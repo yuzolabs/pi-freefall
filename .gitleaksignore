@@ -1,0 +1,3 @@
+# Placeholder "Bearer YOUR-TOKEN" in API examples of a skill removed from the history.
+ed7bb932fff4f7bc94579084739658dd2d234bff:.opencode/skills/fetch-github-copilot-reviews/references/github-api.md:curl-auth-header:28
+ed7bb932fff4f7bc94579084739658dd2d234bff:.opencode/skills/fetch-github-copilot-reviews/references/github-api.md:curl-auth-header:100
