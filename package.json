@@ -5,8 +5,13 @@
   "private": true,
   "packageManager": "bun@1.3.6",
   "scripts": {
-    "check": "bun run lint:md && bun run lint:docs && bun run test && bun run check:rust",
+    "check": "bun run lint:md && bun run lint:docs && bun run test && bun run check:rust && bun run check:bridge",
     "check:rust": "cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked",
+    "check:bridge": "bun run lint:bridge && bun run typecheck && bun run test:bridge",
+    "lint:bridge": "biome check bridge",
+    "format:bridge": "biome format --write bridge",
+    "typecheck": "tsc --noEmit",
+    "test:bridge": "bun test ./bridge",
     "lint:md": "markdownlint-cli2 \"**/*.md\"",
     "lint:docs": "textlint README.md AGENTS.md \"docs/**/*.md\"",
     "test": "uv run --no-project --with pyyaml==6.0.3 python -X utf8 -B -m unittest discover -s .github/tests"
@@ -14,10 +19,14 @@
   "trustedDependencies": [],
   "dependencies": {},
   "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@earendil-works/pi-coding-agent": "^1.8.0",
     "@textlint-ja/textlint-rule-preset-ai-writing": "^1.7.2",
+    "@types/node": "^26.6.11",
     "markdownlint-cli2": "^0.24.2",
     "textlint": "^16.1.3",
     "textlint-rule-ja-space-between-half-and-full-width": "^3.1.0",
-    "textlint-rule-preset-ja-technical-writing": "^12.1.0"
+    "textlint-rule-preset-ja-technical-writing": "^12.1.0",
+    "typescript": "^7.0.2"
   }
 }
