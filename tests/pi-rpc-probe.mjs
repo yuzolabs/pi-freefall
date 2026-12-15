@@ -1,15 +1,46 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const computer = process.env.COMPUTER_USE_EXTENSION ||
   join(agentDir, "npm/node_modules/pi-agent-computer-use/src/index.ts");
-const cli = process.env.PI_CLI || join(process.env.APPDATA || homedir(),
-  "npm/node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+
+function isFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolvePiCli() {
+  if (process.env.PI_CLI && isFile(process.env.PI_CLI)) return process.env.PI_CLI;
+  const prefixes = [
+    ...(process.env.PATH || "").split(delimiter).filter(isAbsolute),
+    ...(process.env.APPDATA ? [join(process.env.APPDATA, "npm")] : []),
+    join(homedir(), ".npm-global", "lib"),
+  ];
+  const entrypoints = [
+    "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+    "node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+  ];
+  for (const entrypoint of entrypoints) {
+    for (const prefix of prefixes) {
+      const candidate = join(prefix, entrypoint);
+      if (isFile(candidate)) return candidate;
+    }
+  }
+  throw new Error(
+    "Pi CLI (@earendil-works/pi-coding-agent dist/bundle/cli.js or dist/cli.js) not found via PI_CLI, PATH, APPDATA/npm, or ~/.npm-global/lib",
+  );
+}
+
+const cli = resolvePiCli();
 
 const pi = spawn(process.execPath, [
   cli, "--mode", "rpc", "--offline", "--no-session", "--no-approve",
