@@ -3,22 +3,226 @@ use super::{
     *,
 };
 use pi_freefall::pi::PiEvent;
+use std::collections::VecDeque;
 use windows::{
     Win32::UI::Controls::*,
     core::{HSTRING, PCWSTR},
 };
 
+const CANCEL: usize = IDCANCEL.0 as usize;
+
+#[derive(Debug, PartialEq, Eq)]
 enum Phase {
     Connecting,
     Ready,
     Running,
-    Confirm(String),
+    Confirm {
+        current: (String, String),
+        queued: VecDeque<(String, String)>,
+    },
     Offline,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionOp {
+    Prompt(String),
+    Confirm(String, bool),
+    Stop,
+    Restart,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Effects {
+    status: Option<String>,
+    clear_input: bool,
+    clear_reply: bool,
+    append_reply: Option<String>,
+    refresh: bool,
+    show_panel: bool,
+    focus_deny: bool,
+    hide_panel: bool,
+}
+
+struct State {
+    phase: Phase,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Connecting,
+        }
+    }
+
+    fn on_event(&mut self, event: PiEvent, mut run: impl FnMut(SessionOp) -> bool) -> Effects {
+        if matches!(self.phase, Phase::Offline) {
+            return Effects::default();
+        }
+        match (&mut self.phase, event) {
+            (_, PiEvent::Disconnected) => {
+                self.phase = Phase::Offline;
+                run(SessionOp::Stop);
+                Effects {
+                    status: Some("接続が切れました".into()),
+                    refresh: true,
+                    ..Default::default()
+                }
+            }
+            (_, PiEvent::Error(error)) => {
+                self.phase = Phase::Offline;
+                run(SessionOp::Stop);
+                Effects {
+                    status: Some(error),
+                    refresh: true,
+                    ..Default::default()
+                }
+            }
+            (Phase::Connecting, PiEvent::Ready) | (Phase::Running, PiEvent::Finished) => {
+                self.phase = Phase::Ready;
+                Effects {
+                    status: Some("送信できます".into()),
+                    refresh: true,
+                    ..Default::default()
+                }
+            }
+            (Phase::Running, PiEvent::Started) => Effects {
+                status: Some("応答中…".into()),
+                ..Default::default()
+            },
+            (Phase::Running, PiEvent::Tool(tool)) => Effects {
+                status: Some(tool),
+                ..Default::default()
+            },
+            (Phase::Running, PiEvent::Text(text)) => Effects {
+                append_reply: Some(text),
+                ..Default::default()
+            },
+            (Phase::Connecting | Phase::Ready, PiEvent::Confirm { id, .. }) => {
+                run(SessionOp::Confirm(id, false));
+                Effects::default()
+            }
+            (Phase::Running, PiEvent::Confirm { id, message }) => {
+                self.phase = Phase::Confirm {
+                    current: (id, message),
+                    queued: VecDeque::new(),
+                };
+                Effects {
+                    status: Some("次の操作を許可しますか？".into()),
+                    refresh: true,
+                    show_panel: true,
+                    focus_deny: true,
+                    ..Default::default()
+                }
+            }
+            (Phase::Confirm { queued, .. }, PiEvent::Confirm { id, message }) => {
+                queued.push_back((id, message));
+                Effects::default()
+            }
+            _ => Effects::default(),
+        }
+    }
+
+    fn on_command(
+        &mut self,
+        raw: usize,
+        input: impl FnOnce() -> String,
+        mut run: impl FnMut(SessionOp) -> bool,
+    ) -> Effects {
+        let id = raw & 0xFFFF;
+        let code = (raw >> 16) & 0xFFFF;
+        if code != 0 {
+            return Effects::default();
+        }
+        match (&mut self.phase, id) {
+            (Phase::Offline, SUBMIT) | (_, STOP) => {
+                if run(SessionOp::Restart) {
+                    self.phase = Phase::Connecting;
+                    Effects {
+                        status: Some("再接続中…".into()),
+                        refresh: true,
+                        ..Default::default()
+                    }
+                } else {
+                    self.phase = Phase::Offline;
+                    Effects {
+                        status: Some("接続が切れました".into()),
+                        refresh: true,
+                        ..Default::default()
+                    }
+                }
+            }
+            (Phase::Ready, SUBMIT) => {
+                let text = input();
+                if text.trim().is_empty() {
+                    return Effects::default();
+                }
+                if text.trim_start().starts_with('/') {
+                    return Effects {
+                        status: Some("スラッシュコマンドは無効です".into()),
+                        ..Default::default()
+                    };
+                }
+                if run(SessionOp::Prompt(text)) {
+                    self.phase = Phase::Running;
+                    Effects {
+                        status: Some("送信中…".into()),
+                        clear_input: true,
+                        clear_reply: true,
+                        refresh: true,
+                        ..Default::default()
+                    }
+                } else {
+                    self.phase = Phase::Offline;
+                    Effects {
+                        status: Some("接続が切れました".into()),
+                        refresh: true,
+                        ..Default::default()
+                    }
+                }
+            }
+            (Phase::Confirm { current, queued }, id)
+                if id == ALLOW || id == DENY || id == CANCEL =>
+            {
+                let allow = id == ALLOW;
+                let current_id = std::mem::take(&mut current.0);
+                let next = queued.pop_front();
+                if !run(SessionOp::Confirm(current_id, allow)) {
+                    self.phase = Phase::Offline;
+                    return Effects {
+                        status: Some("接続が切れました".into()),
+                        refresh: true,
+                        ..Default::default()
+                    };
+                }
+                if let Some(next_current) = next {
+                    *current = next_current;
+                    Effects {
+                        status: Some("次の操作を許可しますか？".into()),
+                        refresh: true,
+                        focus_deny: true,
+                        ..Default::default()
+                    }
+                } else {
+                    self.phase = Phase::Running;
+                    Effects {
+                        status: Some("応答中…".into()),
+                        refresh: true,
+                        ..Default::default()
+                    }
+                }
+            }
+            (_, CANCEL) => Effects {
+                hide_panel: true,
+                ..Default::default()
+            },
+            _ => Effects::default(),
+        }
+    }
 }
 
 pub(super) struct Panel {
     pub session: Session,
-    phase: Phase,
+    state: State,
     window: HWND,
     input: HWND,
     reply: HWND,
@@ -118,114 +322,103 @@ impl Panel {
             allow,
             deny,
             session: Session::start(),
-            phase: Phase::Connecting,
+            state: State::new(),
         };
         panel.refresh();
         Ok(panel)
     }
 
     fn refresh(&self) {
-        let confirming = matches!(self.phase, Phase::Confirm(_));
-        let offline = matches!(self.phase, Phase::Offline);
+        let phase = &self.state.phase;
+        let confirming = matches!(phase, Phase::Confirm { .. });
+        let offline = matches!(phase, Phase::Offline);
         unsafe {
-            let _ = EnableWindow(self.submit, matches!(self.phase, Phase::Ready) || offline);
-            let _ = EnableWindow(
-                self.stop,
-                matches!(self.phase, Phase::Running | Phase::Confirm(_)),
-            );
+            let _ = EnableWindow(self.submit, matches!(phase, Phase::Ready) || offline);
+            let _ = EnableWindow(self.stop, true);
             let _ = EnableWindow(self.allow, confirming);
             let _ = EnableWindow(self.deny, confirming);
         }
         set_text(self.submit, if offline { "再接続" } else { "送信" });
-        if !confirming {
-            set_text(self.question, "");
+        match phase {
+            Phase::Confirm { current, .. } => set_text(self.question, &current.1),
+            _ => set_text(self.question, ""),
         }
     }
 
-    pub fn command(&mut self, id: usize) {
-        let sent = match (&self.phase, id) {
-            (Phase::Offline, SUBMIT) | (Phase::Running | Phase::Confirm(_), STOP) => {
-                self.phase = Phase::Connecting;
-                set_text(self.status, "再接続中…");
-                self.session.restart()
-            }
-            (Phase::Ready, SUBMIT) => {
-                let text = unsafe {
-                    let mut buf = vec![0; GetWindowTextLengthW(self.input) as usize + 1];
-                    let len = GetWindowTextW(self.input, &mut buf);
-                    String::from_utf16_lossy(&buf[..len as usize])
-                };
-                if text.trim().is_empty() {
-                    return;
-                }
-                self.phase = Phase::Running;
-                set_text(self.reply, "");
-                set_text(self.status, "送信中…");
-                self.session.send(Command::Prompt(text))
-            }
-            (Phase::Confirm(key), ALLOW | DENY) => {
-                let sent = self
-                    .session
-                    .send(Command::Confirm(key.clone(), id == ALLOW));
-                self.phase = Phase::Running;
-                set_text(self.status, "応答中…");
-                sent
-            }
-            _ => return,
-        };
-        if !sent {
-            self.phase = Phase::Offline;
-            set_text(self.status, "接続が切れました");
+    fn apply(&self, effects: Effects) {
+        if let Some(status) = effects.status {
+            set_text(self.status, &status);
         }
-        self.refresh();
+        if effects.clear_input {
+            set_text(self.input, "");
+        }
+        if effects.clear_reply {
+            set_text(self.reply, "");
+        }
+        if let Some(text) = effects.append_reply {
+            append_reply(self.reply, &text);
+        }
+        if effects.refresh {
+            self.refresh();
+        }
+        if effects.show_panel {
+            show_panel(self.window);
+        }
+        if effects.focus_deny {
+            unsafe {
+                let _ = SetFocus(Some(self.deny));
+            }
+        }
+        if effects.hide_panel {
+            unsafe {
+                let _ = ShowWindow(self.window, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn command(&mut self, raw: usize) {
+        let input = self.input;
+        let effects = self.state.on_command(
+            raw,
+            || read_window_text(input),
+            |op| run_op(&mut self.session, op),
+        );
+        self.apply(effects);
     }
 
     pub fn poll(&mut self) {
         for _ in 0..64 {
+            if matches!(self.state.phase, Phase::Offline) {
+                break;
+            }
             let Ok(event) = self.session.events.try_recv() else {
                 break;
             };
-            match (&self.phase, event) {
-                (Phase::Offline, _) => break,
-                (_, PiEvent::Disconnected) => {
-                    self.phase = Phase::Offline;
-                    set_text(self.status, "接続が切れました");
-                }
-                (_, PiEvent::Error(error)) => {
-                    self.phase = Phase::Offline;
-                    set_text(self.status, &error);
-                }
-                (Phase::Connecting, PiEvent::Ready) | (Phase::Running, PiEvent::Finished) => {
-                    self.phase = Phase::Ready;
-                    set_text(self.status, "送信できます");
-                }
-                (Phase::Running, PiEvent::Started) => {
-                    set_text(self.status, "応答中…");
-                    continue;
-                }
-                (Phase::Running, PiEvent::Tool(tool)) => {
-                    set_text(self.status, &tool);
-                    continue;
-                }
-                (Phase::Running, PiEvent::Text(text)) => {
-                    append_reply(self.reply, &text);
-                    continue;
-                }
-                (Phase::Running, PiEvent::Confirm { id, message }) => {
-                    self.phase = Phase::Confirm(id);
-                    set_text(self.status, "次の操作を許可しますか？");
-                    set_text(self.question, &message);
-                    self.refresh();
-                    show_panel(self.window);
-                    unsafe {
-                        let _ = SetFocus(Some(self.deny));
-                    }
-                    continue;
-                }
-                _ => continue,
-            }
-            self.refresh();
+            let effects = self
+                .state
+                .on_event(event, |op| run_op(&mut self.session, op));
+            self.apply(effects);
         }
+    }
+}
+
+fn run_op(session: &mut Session, op: SessionOp) -> bool {
+    match op {
+        SessionOp::Prompt(text) => session.send(Command::Prompt(text)),
+        SessionOp::Confirm(id, allow) => session.send(Command::Confirm(id, allow)),
+        SessionOp::Stop => {
+            session.stop();
+            true
+        }
+        SessionOp::Restart => session.restart(),
+    }
+}
+
+fn read_window_text(hwnd: HWND) -> String {
+    unsafe {
+        let mut buf = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..len as usize])
     }
 }
 
@@ -256,5 +449,305 @@ fn append_reply(reply: HWND, text: &str) {
             Some(LPARAM(text.as_ptr() as isize)),
         );
         SendMessageW(reply, EM_SCROLLCARET, None, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dispatch(ops: &mut Vec<SessionOp>, succeed: bool) -> impl FnMut(SessionOp) -> bool + '_ {
+        move |op| {
+            ops.push(op);
+            succeed
+        }
+    }
+
+    fn running_state() -> State {
+        let mut state = State::new();
+        let mut ops = Vec::new();
+        let _ = state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        let _ = state.on_command(SUBMIT, || "hello".into(), dispatch(&mut ops, true));
+        assert_eq!(state.phase, Phase::Running);
+        state
+    }
+
+    #[test]
+    fn confirm_events_queue_fifo_and_drain_without_dropping_ids() {
+        let mut state = running_state();
+        let mut ops = Vec::new();
+
+        let first = state.on_event(
+            PiEvent::Confirm {
+                id: "c1".into(),
+                message: "first".into(),
+            },
+            dispatch(&mut ops, true),
+        );
+        assert_eq!(
+            first,
+            Effects {
+                status: Some("次の操作を許可しますか？".into()),
+                refresh: true,
+                show_panel: true,
+                focus_deny: true,
+                ..Default::default()
+            }
+        );
+
+        let second = state.on_event(
+            PiEvent::Confirm {
+                id: "c2".into(),
+                message: "second".into(),
+            },
+            dispatch(&mut ops, true),
+        );
+        let third = state.on_event(
+            PiEvent::Confirm {
+                id: "c3".into(),
+                message: "third".into(),
+            },
+            dispatch(&mut ops, true),
+        );
+        assert_eq!(second, Effects::default());
+        assert_eq!(third, Effects::default());
+        assert_eq!(
+            state.phase,
+            Phase::Confirm {
+                current: ("c1".into(), "first".into()),
+                queued: VecDeque::from([
+                    ("c2".into(), "second".into()),
+                    ("c3".into(), "third".into()),
+                ]),
+            }
+        );
+
+        let allow_first = state.on_command(ALLOW, String::new, dispatch(&mut ops, true));
+        assert_eq!(
+            allow_first,
+            Effects {
+                status: Some("次の操作を許可しますか？".into()),
+                refresh: true,
+                focus_deny: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            state.phase,
+            Phase::Confirm {
+                current: ("c2".into(), "second".into()),
+                queued: VecDeque::from([("c3".into(), "third".into())]),
+            }
+        );
+
+        let cancel_second = state.on_command(CANCEL, String::new, dispatch(&mut ops, true));
+        assert_eq!(
+            cancel_second,
+            Effects {
+                status: Some("次の操作を許可しますか？".into()),
+                refresh: true,
+                focus_deny: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            state.phase,
+            Phase::Confirm {
+                current: ("c3".into(), "third".into()),
+                queued: VecDeque::new(),
+            }
+        );
+
+        let deny_third = state.on_command(DENY, String::new, dispatch(&mut ops, true));
+        assert_eq!(
+            deny_third,
+            Effects {
+                status: Some("応答中…".into()),
+                refresh: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(state.phase, Phase::Running);
+        assert_eq!(
+            ops,
+            vec![
+                SessionOp::Confirm("c1".into(), true),
+                SessionOp::Confirm("c2".into(), false),
+                SessionOp::Confirm("c3".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn preready_and_ready_confirms_are_denied_immediately() {
+        let mut state = State::new();
+        let mut ops = Vec::new();
+        let effects = state.on_event(
+            PiEvent::Confirm {
+                id: "early".into(),
+                message: "nope".into(),
+            },
+            dispatch(&mut ops, true),
+        );
+        assert_eq!(effects, Effects::default());
+        assert_eq!(state.phase, Phase::Connecting);
+
+        let _ = state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        let effects = state.on_event(
+            PiEvent::Confirm {
+                id: "idle".into(),
+                message: "nope".into(),
+            },
+            dispatch(&mut ops, true),
+        );
+        assert_eq!(effects, Effects::default());
+        assert_eq!(state.phase, Phase::Ready);
+        assert_eq!(
+            ops,
+            vec![
+                SessionOp::Confirm("early".into(), false),
+                SessionOp::Confirm("idle".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn error_stops_background_session_and_enters_offline() {
+        let mut state = running_state();
+        let mut ops = Vec::new();
+
+        let effects = state.on_event(PiEvent::Error("Pi failed".into()), dispatch(&mut ops, true));
+        assert_eq!(state.phase, Phase::Offline);
+        assert_eq!(ops, vec![SessionOp::Stop]);
+        assert_eq!(
+            effects,
+            Effects {
+                status: Some("Pi failed".into()),
+                refresh: true,
+                ..Default::default()
+            }
+        );
+
+        let ignored = state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        assert_eq!(ignored, Effects::default());
+        assert_eq!(state.phase, Phase::Offline);
+        assert_eq!(ops, vec![SessionOp::Stop]);
+    }
+
+    #[test]
+    fn stop_works_from_every_phase_and_discards_queued_confirmations() {
+        let phases = [
+            Phase::Connecting,
+            Phase::Ready,
+            Phase::Running,
+            Phase::Confirm {
+                current: ("c1".into(), "first".into()),
+                queued: VecDeque::from([("c2".into(), "second".into())]),
+            },
+            Phase::Offline,
+        ];
+
+        for initial in phases {
+            let mut state = State { phase: initial };
+            let mut ops = Vec::new();
+            let effects = state.on_command(STOP, String::new, dispatch(&mut ops, true));
+            assert_eq!(state.phase, Phase::Connecting);
+            assert_eq!(ops, vec![SessionOp::Restart]);
+            assert_eq!(
+                effects,
+                Effects {
+                    status: Some("再接続中…".into()),
+                    refresh: true,
+                    ..Default::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn empty_and_slash_prompts_are_rejected_without_leaving_ready() {
+        let mut state = State::new();
+        let mut ops = Vec::new();
+        let _ = state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+
+        for blank in ["", "   \r\n\t "] {
+            let effects = state.on_command(SUBMIT, || blank.into(), dispatch(&mut ops, true));
+            assert_eq!(effects, Effects::default());
+            assert_eq!(state.phase, Phase::Ready);
+        }
+
+        for slash in ["/help", "  /compact"] {
+            let effects = state.on_command(SUBMIT, || slash.into(), dispatch(&mut ops, true));
+            assert_eq!(
+                effects,
+                Effects {
+                    status: Some("スラッシュコマンドは無効です".into()),
+                    ..Default::default()
+                }
+            );
+            assert_eq!(state.phase, Phase::Ready);
+        }
+        assert!(ops.is_empty());
+
+        let failed = state.on_command(SUBMIT, || "hello".into(), dispatch(&mut ops, false));
+        assert_eq!(state.phase, Phase::Offline);
+        assert_eq!(
+            failed,
+            Effects {
+                status: Some("接続が切れました".into()),
+                refresh: true,
+                ..Default::default()
+            }
+        );
+
+        let _ = state.on_command(STOP, String::new, dispatch(&mut ops, true));
+        let _ = state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        let sent = state.on_command(SUBMIT, || "hello".into(), dispatch(&mut ops, true));
+        assert_eq!(state.phase, Phase::Running);
+        assert_eq!(
+            sent,
+            Effects {
+                status: Some("送信中…".into()),
+                clear_input: true,
+                clear_reply: true,
+                refresh: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            ops,
+            vec![
+                SessionOp::Prompt("hello".into()),
+                SessionOp::Restart,
+                SessionOp::Prompt("hello".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn nonzero_command_codes_ignored_and_escape_hides_outside_confirm() {
+        let mut state = State::new();
+        let mut ops = Vec::new();
+        let _ = state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+
+        let ignored = state.on_command(
+            (0x0300 << 16) | SUBMIT,
+            || "hello".into(),
+            dispatch(&mut ops, true),
+        );
+        assert_eq!(ignored, Effects::default());
+        assert_eq!(state.phase, Phase::Ready);
+        assert!(ops.is_empty());
+
+        let escaped = state.on_command(CANCEL, String::new, dispatch(&mut ops, true));
+        assert_eq!(
+            escaped,
+            Effects {
+                hide_panel: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(state.phase, Phase::Ready);
+        assert!(ops.is_empty());
     }
 }

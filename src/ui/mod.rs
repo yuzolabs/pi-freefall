@@ -22,8 +22,14 @@ const ALLOW: usize = 5;
 const DENY: usize = 6;
 const HOTKEY: i32 = 1;
 
+struct TrayState {
+    icon: NOTIFYICONDATAW,
+    taskbar_created: u32,
+}
+
 thread_local! {
     static PANEL: RefCell<Option<Panel>> = const {RefCell::new(None)};
+    static TRAY_STATE: RefCell<Option<TrayState>> = const {RefCell::new(None)};
 }
 
 pub fn run_tray() -> Result<()> {
@@ -41,15 +47,24 @@ pub fn run_tray() -> Result<()> {
         if RegisterClassW(&class) == 0 {
             return Err(Error::from_thread());
         }
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let ex_style = WINDOW_EX_STYLE::default();
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 580,
+            bottom: 470,
+        };
+        AdjustWindowRectEx(&mut rect, style, false, ex_style)?;
         let hwnd = CreateWindowExW(
-            Default::default(),
+            ex_style,
             class.lpszClassName,
             w!("Pi Freefall"),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            600,
-            515,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
             None,
             None,
             Some(instance),
@@ -62,7 +77,17 @@ pub fn run_tray() -> Result<()> {
             VK_ESCAPE.0 as u32,
         )
         .is_ok();
-        let panel = Panel::create(hwnd, hotkey)?;
+        let panel = match Panel::create(hwnd, hotkey) {
+            Ok(panel) => panel,
+            Err(error) => {
+                if hotkey {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
+                }
+                let _ = DestroyWindow(hwnd);
+                return Err(error);
+            }
+        };
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         let mut icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -75,10 +100,29 @@ pub fn run_tray() -> Result<()> {
         for (slot, ch) in icon.szTip.iter_mut().zip("Pi Freefall".encode_utf16()) {
             *slot = ch;
         }
+        let cleanup_startup = |panel: Panel| {
+            if hotkey {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
+            }
+            let _ = DestroyWindow(hwnd);
+            panel.session.shutdown();
+        };
         if SetTimer(Some(hwnd), 1, 32, None) == 0 {
-            return Err(Error::from_thread());
+            let error = Error::from_thread();
+            cleanup_startup(panel);
+            return Err(error);
         }
-        Shell_NotifyIconW(NIM_ADD, &icon).ok()?;
+        if let Err(error) = Shell_NotifyIconW(NIM_ADD, &icon).ok() {
+            let _ = KillTimer(Some(hwnd), 1);
+            cleanup_startup(panel);
+            return Err(error);
+        }
+        TRAY_STATE.with(|s| {
+            s.replace(Some(TrayState {
+                icon,
+                taskbar_created,
+            }))
+        });
         PANEL.with(|p| p.replace(Some(panel)));
         show_panel(hwnd);
         let mut msg = MSG::default();
@@ -93,8 +137,11 @@ pub fn run_tray() -> Result<()> {
                 DispatchMessageW(&msg);
             }
         };
+        let _ = TRAY_STATE.take();
         let _ = Shell_NotifyIconW(NIM_DELETE, &icon);
-        let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
+        if hotkey {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
+        }
         let _ = DestroyWindow(hwnd);
         if let Some(panel) = PANEL.take() {
             panel.session.shutdown();
@@ -139,8 +186,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 WM_RBUTTONUP => tray_menu(hwnd).unwrap_or_else(|_| show_panel(hwnd)),
                 _ => {}
             },
-            WM_COMMAND if w.0 == OPEN => show_panel(hwnd),
-            WM_COMMAND if w.0 == EXIT => PostQuitMessage(0),
+            WM_COMMAND if (w.0 & 0xFFFF) == OPEN && ((w.0 >> 16) & 0xFFFF) == 0 => {
+                show_panel(hwnd);
+            }
+            WM_COMMAND if (w.0 & 0xFFFF) == EXIT && ((w.0 >> 16) & 0xFFFF) == 0 => {
+                PostQuitMessage(0);
+            }
             WM_COMMAND | WM_HOTKEY | WM_TIMER => {
                 PANEL.with(|slot| {
                     // Win32 may synchronously notify the parent during edit updates.
@@ -156,7 +207,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     }
                 });
             }
-            _ => return DefWindowProcW(hwnd, msg, w, l),
+            _ => {
+                let handled = TRAY_STATE.with(|slot| {
+                    if let Ok(slot) = slot.try_borrow()
+                        && let Some(state) = slot.as_ref()
+                        && state.taskbar_created != 0
+                        && msg == state.taskbar_created
+                    {
+                        let _ = Shell_NotifyIconW(NIM_ADD, &state.icon);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !handled {
+                    return DefWindowProcW(hwnd, msg, w, l);
+                }
+            }
         }
         LRESULT(0)
     }

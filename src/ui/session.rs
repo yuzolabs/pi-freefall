@@ -7,13 +7,14 @@ use std::{
 pub(super) enum Command {
     Prompt(String),
     Confirm(String, bool),
+    Stop,
     Restart(Sender<PiEvent>),
 }
 
 pub(super) struct Session {
-    commands: Sender<Command>,
+    commands: Option<Sender<Command>>,
     pub events: Receiver<PiEvent>,
-    worker: JoinHandle<()>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Session {
@@ -22,34 +23,50 @@ impl Session {
         let (tx, events) = mpsc::channel();
         let worker = thread::spawn(move || run_client(rx, tx));
         Self {
-            commands,
+            commands: Some(commands),
             events,
-            worker,
+            worker: Some(worker),
         }
     }
 
     pub fn send(&self, command: Command) -> bool {
-        self.commands.send(command).is_ok()
+        self.commands
+            .as_ref()
+            .is_some_and(|commands| commands.send(command).is_ok())
+    }
+
+    pub fn stop(&mut self) {
+        // Dropping the receiver discards queued events before stopping.
+        let (_, events) = mpsc::channel();
+        self.events = events;
+        let _ = self.send(Command::Stop);
     }
 
     pub fn restart(&mut self) -> bool {
-        // Dropping the receiver also discards callbacks queued before abort.
+        // Dropping the receiver also discards callbacks queued before restart.
         let (tx, events) = mpsc::channel();
         self.events = events;
         self.send(Command::Restart(tx))
     }
 
     pub fn shutdown(self) {
-        drop(self.commands);
-        drop(self.events);
-        let _ = self.worker.join();
+        drop(self);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        drop(self.commands.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
 fn run_client(commands: Receiver<Command>, mut events: Sender<PiEvent>) {
     loop {
         let callback = events.clone();
-        let client = match PiClient::start(move |event| {
+        let mut client = match PiClient::start(move |event| {
             let _ = callback.send(event);
         }) {
             Ok(client) => Some(client),
@@ -59,23 +76,25 @@ fn run_client(commands: Receiver<Command>, mut events: Sender<PiEvent>) {
             }
         };
         loop {
-            let result = match (commands.recv(), &client) {
-                (Err(_), _) => {
-                    if let Some(client) = client {
-                        let _ = client.abort();
-                    }
-                    return;
+            let result = match commands.recv() {
+                Err(_) => return,
+                Ok(Command::Stop) => {
+                    client = None;
+                    continue;
                 }
-                (Ok(Command::Restart(next)), _) => {
-                    if let Some(client) = client {
-                        let _ = client.abort();
-                    }
+                Ok(Command::Restart(next)) => {
+                    drop(client);
                     events = next;
                     break;
                 }
-                (Ok(Command::Prompt(text)), Some(client)) => client.prompt(&text),
-                (Ok(Command::Confirm(id, allow)), Some(client)) => client.confirm(&id, allow),
-                (_, None) => continue,
+                Ok(Command::Prompt(text)) => match &client {
+                    Some(client) => client.prompt(&text),
+                    None => continue,
+                },
+                Ok(Command::Confirm(id, allow)) => match &client {
+                    Some(client) => client.confirm(&id, allow),
+                    None => continue,
+                },
             };
             if let Err(error) = result {
                 let _ = events.send(PiEvent::Error(error.to_string()));
