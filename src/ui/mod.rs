@@ -1,3 +1,4 @@
+mod dictation;
 mod panel;
 mod session;
 
@@ -25,6 +26,7 @@ const SUBMIT: usize = 4;
 const ALLOW: usize = 5;
 const DENY: usize = 6;
 const HOTKEY: i32 = 1;
+const PTT: i32 = 2;
 
 struct TrayState {
     icon: NOTIFYICONDATAW,
@@ -57,7 +59,7 @@ pub fn run_tray() -> Result<()> {
             left: 0,
             top: 0,
             right: 580,
-            bottom: 470,
+            bottom: 560,
         };
         AdjustWindowRectEx(&mut rect, style, false, ex_style)?;
         let hwnd = CreateWindowExW(
@@ -108,7 +110,9 @@ pub fn run_tray() -> Result<()> {
             if hotkey {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
             }
+            let _ = UnregisterHotKey(Some(hwnd), PTT);
             let _ = DestroyWindow(hwnd);
+            panel.dictation.shutdown();
             panel.session.shutdown();
         };
         if SetTimer(Some(hwnd), 1, 32, None) == 0 {
@@ -146,8 +150,10 @@ pub fn run_tray() -> Result<()> {
         if hotkey {
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY);
         }
+        let _ = UnregisterHotKey(Some(hwnd), PTT);
         let _ = DestroyWindow(hwnd);
         if let Some(panel) = PANEL.take() {
+            panel.dictation.shutdown();
             panel.session.shutdown();
         }
         result
@@ -226,6 +232,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         match msg {
                             WM_TIMER => panel.poll(),
                             WM_HOTKEY if w.0 == HOTKEY as usize => panel.command(STOP),
+                            WM_HOTKEY if w.0 == PTT as usize => panel.start_dictation(),
                             WM_COMMAND => panel.command(w.0),
                             _ => {}
                         }
