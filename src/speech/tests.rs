@@ -59,3 +59,56 @@ fn cancel_then_synthesize_and_transcribe() -> Result<(), String> {
     assert!(text.contains("東京"), "{text}");
     Ok(())
 }
+
+#[test]
+fn default_voice_prefers_ono_anna_then_first_then_none() {
+    let with_ono = ["serena".into(), "ono_anna".into(), "ryan".into()];
+    assert_eq!(default_voice(&with_ono), Some("ono_anna"));
+
+    let without_ono = ["serena".into(), "ryan".into()];
+    assert_eq!(default_voice(&without_ono), Some("serena"));
+
+    assert_eq!(default_voice(&[]), None);
+}
+
+#[test]
+fn cancellation_handle_tracks_active_and_cancelled_state() {
+    #[derive(Clone)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let handle = CancellationHandle(Arc::new(Mutex::new(Input {
+        pipe: Box::new(SharedBuf(written.clone())),
+        active: Some("7".into()),
+        cancelled: false,
+    })));
+
+    handle.cancel();
+    {
+        let mut input = handle.0.lock().unwrap();
+        assert_eq!(input.active, None);
+        assert!(input.cancelled);
+        assert!(input.finish());
+        assert!(!input.cancelled);
+        assert!(!input.finish());
+    }
+
+    let sent = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    let frame: Value = serde_json::from_str(sent.trim()).unwrap();
+    assert_eq!(frame, json!({"type":"cancel","id":"7"}));
+
+    // Late cancel after finish (active already cleared) does not emit a cancel frame.
+    let len_before = written.lock().unwrap().len();
+    handle.cancel();
+    assert_eq!(written.lock().unwrap().len(), len_before);
+    assert!(!handle.0.lock().unwrap().cancelled);
+}

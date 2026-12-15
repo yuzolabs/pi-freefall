@@ -2,7 +2,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    path::PathBuf,
+    process::{Child, ChildStdout, Command, Stdio},
     sync::{Arc, Mutex},
 };
 
@@ -30,8 +31,27 @@ struct Pin {
     path: String,
 }
 
+fn speech_executable() -> PathBuf {
+    let candidates = [
+        std::env::var_os("SPEECH_EXECUTABLE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("speech.exe"))),
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join("PiFreefall/bin/speech.exe")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("speech"))
+}
+
 fn speech() -> Command {
-    let mut command = Command::new("speech");
+    let mut command = Command::new(speech_executable());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -119,13 +139,19 @@ pub fn pull(id: &str) -> Result<(), String> {
 }
 
 struct Input {
-    pipe: ChildStdin,
+    pipe: Box<dyn Write + Send>,
     active: Option<String>,
+    cancelled: bool,
 }
 
 impl Input {
     fn send(&mut self, message: Value) -> Result<(), String> {
         writeln!(self.pipe, "{message}").map_err(failure)
+    }
+
+    fn finish(&mut self) -> bool {
+        self.active = None;
+        std::mem::replace(&mut self.cancelled, false)
     }
 }
 
@@ -136,6 +162,7 @@ impl CancellationHandle {
     pub fn cancel(&self) {
         let mut input = self.0.lock().unwrap();
         if let Some(id) = input.active.take() {
+            input.cancelled = true;
             let _ = input.send(json!({"type":"cancel","id":id}));
         }
     }
@@ -201,17 +228,23 @@ impl Worker {
         // A catalog name would let speech fetch a missing model automatically.
         let expected: Value =
             serde_json::from_slice(&output(&["info", &pin.path, "--json"])?).map_err(failure)?;
+        let device = std::env::var("SPEECH_DEVICE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "cpu".into());
         let mut child = speech()
-            .args(["worker", &pin.path, "--device", "cpu", "--no-warmup"])
+            .args(["worker", &pin.path, "--device", &device, "--no-warmup"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(failure)?;
         let mut worker = Self {
             reader: BufReader::new(child.stdout.take().unwrap()),
             input: CancellationHandle(Arc::new(Mutex::new(Input {
-                pipe: child.stdin.take().unwrap(),
+                pipe: Box::new(child.stdin.take().unwrap()),
                 active: None,
+                cancelled: false,
             }))),
             child,
             kind,
@@ -261,12 +294,8 @@ impl Worker {
     }
 
     pub fn synthesize(&mut self, text: &str, emit: impl FnMut(u32, &[i16])) -> Result<(), String> {
-        let voice = self
-            .voices
-            .iter()
-            .any(|v| v == "ono_anna")
-            .then_some("ono_anna");
-        self.synthesize_with_voice(text, voice, emit)
+        let voice = default_voice(&self.voices).map(str::to_owned);
+        self.synthesize_with_voice(text, voice.as_deref(), emit)
     }
 
     pub fn synthesize_with_voice(
@@ -297,21 +326,26 @@ impl Worker {
         message["id"] = json!(id);
         {
             let mut input = self.input.0.lock().unwrap();
-            if let Some(samples) = audio {
-                for (seq, chunk) in samples.chunks(16000).enumerate() {
-                    let bytes: Vec<_> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-                    input.send(
-                        json!({"type":"chunk","id":id,"seq":seq,"pcm":STANDARD.encode(bytes)}),
-                    )?;
-                }
-            }
-            input.send(message)?;
             input.active = Some(id.clone());
+            input.cancelled = false;
+            let write_result = (|| -> Result<(), String> {
+                if let Some(samples) = audio {
+                    for (seq, chunk) in samples.chunks(16000).enumerate() {
+                        let bytes: Vec<_> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+                        input.send(
+                            json!({"type":"chunk","id":id,"seq":seq,"pcm":STANDARD.encode(bytes)}),
+                        )?;
+                    }
+                }
+                input.send(message)
+            })();
+            if let Err(err) = write_result {
+                input.finish();
+                return Err(err);
+            }
         }
         let result = self.receive(&id, &mut emit);
-        if self.input.0.lock().unwrap().active.take().is_none() {
-            return Err("speech.cpp request cancelled".into());
-        }
+        self.input.0.lock().unwrap().finish();
         result
     }
 
@@ -334,11 +368,15 @@ impl Worker {
                     let pcm: Vec<_> = pairs.iter().copied().map(i16::from_le_bytes).collect();
                     seq += 1;
                     samples += pcm.len() as u64;
-                    if self.input.0.lock().unwrap().active.is_some() {
+                    if !self.input.0.lock().unwrap().cancelled {
                         emit(self.rate, &pcm);
                     }
                 }
                 "end" => {
+                    let was_cancelled = self.input.0.lock().unwrap().finish();
+                    if was_cancelled {
+                        return Err("speech.cpp request cancelled".into());
+                    }
                     if msg["stop"] != "complete" {
                         return Err(format!("speech.cpp stopped: {}", msg["stop"]));
                     }
@@ -347,9 +385,20 @@ impl Worker {
                     }
                     return Ok(msg);
                 }
-                "cancelled" => return Err("speech.cpp request cancelled".into()),
+                "cancelled" => {
+                    self.input.0.lock().unwrap().finish();
+                    return Err("speech.cpp request cancelled".into());
+                }
                 _ => return Err("Unexpected speech.cpp worker response".into()),
             }
         }
     }
+}
+
+fn default_voice(voices: &[String]) -> Option<&str> {
+    voices
+        .iter()
+        .find(|v| v.as_str() == "ono_anna")
+        .or_else(|| voices.first())
+        .map(String::as_str)
 }

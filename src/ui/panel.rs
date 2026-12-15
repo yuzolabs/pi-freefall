@@ -1,3 +1,5 @@
+mod settings;
+
 use super::{
     session::{Command, Session},
     *,
@@ -10,6 +12,7 @@ use windows::{
 };
 
 const CANCEL: usize = IDCANCEL.0 as usize;
+const SETTINGS: usize = 110;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Phase {
@@ -244,6 +247,7 @@ impl State {
 pub(super) struct Panel {
     pub session: Session,
     state: State,
+    settings: settings::Settings,
     window: HWND,
     input: HWND,
     reply: HWND,
@@ -255,42 +259,54 @@ pub(super) struct Panel {
     deny: HWND,
 }
 
+fn control(
+    window: HWND,
+    class: PCWSTR,
+    label: PCWSTR,
+    id: usize,
+    style: WINDOW_STYLE,
+    [x, y, width, height]: [i32; 4],
+) -> Result<HWND> {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            class,
+            label,
+            WS_CHILD | WS_VISIBLE | style,
+            x,
+            y,
+            width,
+            height,
+            Some(window),
+            Some(HMENU(id as _)),
+            None,
+            None,
+        )?;
+        SendMessageW(
+            hwnd,
+            WM_SETFONT,
+            Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
+            Some(LPARAM(1)),
+        );
+        Ok(hwnd)
+    }
+}
+
 impl Panel {
     pub fn create(window: HWND, hotkey: bool) -> Result<Self> {
-        let control = |class: PCWSTR,
-                       label: PCWSTR,
-                       id: usize,
-                       style: WINDOW_STYLE,
-                       x,
-                       y,
-                       width,
-                       height| unsafe {
-            let hwnd = CreateWindowExW(
-                Default::default(),
-                class,
+        let button = |label, id, x, y, width| {
+            control(
+                window,
+                w!("BUTTON"),
                 label,
-                WS_CHILD | WS_VISIBLE | style,
-                x,
-                y,
-                width,
-                height,
-                Some(window),
-                Some(HMENU(id as _)),
-                None,
-                None,
-            )?;
-            SendMessageW(
-                hwnd,
-                WM_SETFONT,
-                Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)),
-                Some(LPARAM(1)),
-            );
-            Ok::<_, Error>(hwnd)
+                id,
+                WS_TABSTOP,
+                [x, y, width, 30],
+            )
         };
-        let button =
-            |label, id, x, y, width| control(w!("BUTTON"), label, id, WS_TABSTOP, x, y, width, 30);
         let edit = |y, height, flags| {
             control(
+                window,
                 w!("EDIT"),
                 w!(""),
                 0,
@@ -298,22 +314,18 @@ impl Panel {
                     | WS_BORDER
                     | WS_VSCROLL
                     | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | flags) as u32),
-                12,
-                y,
-                556,
-                height,
+                [12, y, 556, height],
             )
         };
         let status = control(
+            window,
             w!("STATIC"),
             w!("接続中…"),
             0,
             Default::default(),
-            12,
-            12,
-            556,
-            32,
+            [12, 12, 440, 32],
         )?;
+        let toggle = button(w!("音声設定"), SETTINGS, 468, 8, 100)?;
         let reply = edit(46, 170, ES_READONLY)?;
         let question = edit(224, 64, ES_READONLY)?;
         let deny = button(w!("拒否"), DENY, 370, 295, 95)?;
@@ -327,12 +339,20 @@ impl Panel {
         } else {
             w!("緊急停止キーを登録できません")
         };
-        control(w!("STATIC"), hint, 0, Default::default(), 100, 432, 265, 24)?;
+        control(
+            window,
+            w!("STATIC"),
+            hint,
+            0,
+            Default::default(),
+            [100, 432, 265, 24],
+        )?;
         unsafe {
             SendMessageW(reply, EM_SETLIMITTEXT, Some(WPARAM(0)), None);
             let _ = SetFocus(Some(input));
         }
         let state = State::new();
+        let settings = settings::Settings::create(window, toggle, reply)?;
         set_text(window, &format!("Pi Freefall [{}]", state.mode.label()));
         let panel = Self {
             window,
@@ -346,6 +366,7 @@ impl Panel {
             deny,
             session: Session::start(state.mode),
             state,
+            settings,
         };
         panel.refresh();
         Ok(panel)
@@ -372,7 +393,10 @@ impl Panel {
         }
     }
 
-    fn apply(&self, effects: Effects) {
+    fn apply(&mut self, effects: Effects) {
+        if effects.show_panel || effects.clear_reply || effects.window_title.is_some() {
+            self.settings.close();
+        }
         if let Some(status) = effects.status {
             set_text(self.status, &status);
         }
@@ -407,6 +431,12 @@ impl Panel {
     }
 
     pub fn command(&mut self, raw: usize) {
+        if self.settings.command(raw) {
+            return;
+        }
+        if raw == STOP {
+            self.settings.close();
+        }
         let input = self.input;
         let effects = self.state.on_command(
             raw,
@@ -417,6 +447,7 @@ impl Panel {
     }
 
     pub fn poll(&mut self) {
+        let _ = self.settings.poll();
         for _ in 0..64 {
             if matches!(self.state.phase, Phase::Offline) {
                 break;

@@ -31,21 +31,38 @@ impl Default for VoicePreferences {
 }
 
 fn preferences_path() -> Result<PathBuf, String> {
-    let root = std::env::var_os("APPDATA").ok_or("APPDATA is not set")?;
-    Ok(PathBuf::from(root).join("PiFreefall").join("voice.toml"))
+    let dir = match std::env::var_os("FREEFALL_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        Some(dir) => dir,
+        None => {
+            let root = std::env::var_os("APPDATA").ok_or("APPDATA is not set")?;
+            PathBuf::from(root).join("PiFreefall")
+        }
+    };
+    Ok(dir.join("voice.toml"))
 }
 
 impl VoicePreferences {
+    pub fn current() -> Result<Self, String> {
+        Self::read_unvalidated(&preferences_path()?)
+    }
+
     pub fn load(models: &[Model]) -> Result<Self, String> {
         Self::read(&preferences_path()?, models)
     }
 
+    fn read_unvalidated(path: &Path) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(data) => toml::from_str(&data).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     fn read(path: &Path, models: &[Model]) -> Result<Self, String> {
-        let prefs: Self = match fs::read_to_string(path) {
-            Ok(data) => toml::from_str(&data).map_err(|e| e.to_string())?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(e.to_string()),
-        };
+        let prefs = Self::read_unvalidated(path)?;
         prefs.validate(models)?;
         Ok(prefs)
     }
@@ -116,5 +133,67 @@ mod tests {
         prefs.write(&path).unwrap();
         assert!(VoicePreferences::read(&path, &models).is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn read_unvalidated_and_current_handle_missing_saved_and_malformed_files() {
+        struct EnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev {
+                        Some(val) => std::env::set_var(self.key, val),
+                        None => std::env::remove_var(self.key),
+                    }
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("freefall-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let voice_path = dir.join("voice.toml");
+
+        assert_eq!(
+            VoicePreferences::read_unvalidated(&voice_path).unwrap(),
+            VoicePreferences::default()
+        );
+
+        let _guard = EnvGuard {
+            key: "FREEFALL_CONFIG_DIR",
+            prev: std::env::var_os("FREEFALL_CONFIG_DIR"),
+        };
+        unsafe { std::env::set_var("FREEFALL_CONFIG_DIR", &dir) };
+        assert_eq!(preferences_path().unwrap(), voice_path);
+        assert_eq!(
+            VoicePreferences::current().unwrap(),
+            VoicePreferences::default()
+        );
+
+        let saved = VoicePreferences {
+            asr_model: "custom-asr".into(),
+            tts_model: "custom-tts".into(),
+            asr_enabled: true,
+            tts_enabled: true,
+            voice: Some("ono_anna".into()),
+        };
+        saved.write(&voice_path).unwrap();
+        assert_eq!(
+            VoicePreferences::read_unvalidated(&voice_path).unwrap(),
+            saved
+        );
+        assert_eq!(VoicePreferences::current().unwrap(), saved);
+
+        fs::write(&voice_path, "asr_enabled = [not valid toml").unwrap();
+        assert!(VoicePreferences::read_unvalidated(&voice_path).is_err());
+        assert!(VoicePreferences::current().is_err());
+
+        unsafe { std::env::set_var("FREEFALL_CONFIG_DIR", "") };
+        assert_ne!(preferences_path().unwrap(), voice_path);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
