@@ -1,7 +1,7 @@
 mod settings;
 
 use super::{
-    dictation,
+    dictation, narrator,
     session::{Command, Session},
     *,
 };
@@ -45,6 +45,8 @@ struct Effects {
     clear_input: bool,
     clear_reply: bool,
     append_reply: Option<String>,
+    speak_finished: bool,
+    stop_narrator: bool,
     refresh: bool,
     show_panel: bool,
     focus_deny: bool,
@@ -71,6 +73,7 @@ impl State {
             Effects {
                 status: Some("再接続中…".into()),
                 window_title,
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -79,6 +82,7 @@ impl State {
             Effects {
                 status: Some("接続が切れました".into()),
                 window_title,
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -97,6 +101,7 @@ impl State {
                 status: Some("送信中…".into()),
                 clear_input,
                 clear_reply: true,
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -104,6 +109,7 @@ impl State {
             self.phase = Phase::Offline;
             Effects {
                 status: Some("接続が切れました".into()),
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -137,6 +143,7 @@ impl State {
                 run(SessionOp::Stop);
                 Effects {
                     status: Some("接続が切れました".into()),
+                    stop_narrator: true,
                     refresh: true,
                     ..Default::default()
                 }
@@ -146,14 +153,17 @@ impl State {
                 run(SessionOp::Stop);
                 Effects {
                     status: Some(error),
+                    stop_narrator: true,
                     refresh: true,
                     ..Default::default()
                 }
             }
             (Phase::Connecting, PiEvent::Ready) | (Phase::Running, PiEvent::Finished) => {
+                let speak_finished = matches!(self.phase, Phase::Running);
                 self.phase = Phase::Ready;
                 Effects {
                     status: Some("送信できます".into()),
+                    speak_finished,
                     refresh: true,
                     ..Default::default()
                 }
@@ -277,9 +287,11 @@ impl State {
 pub(super) struct Panel {
     pub session: Session,
     pub dictation: dictation::Dictation,
+    pub narrator: narrator::Narrator,
     state: State,
     settings: settings::Settings,
     prefs: VoicePreferences,
+    reply_buffer: String,
     ptt_registered: bool,
     window: HWND,
     transcript: HWND,
@@ -409,9 +421,11 @@ impl Panel {
             deny,
             session: Session::start(state.mode),
             dictation: dictation::Dictation::start(),
+            narrator: narrator::Narrator::default(),
             state,
             settings,
             prefs: VoicePreferences::default(),
+            reply_buffer: String::new(),
             ptt_registered: false,
         };
         panel.refresh();
@@ -454,10 +468,23 @@ impl Panel {
             set_text(self.input, "");
         }
         if effects.clear_reply {
+            self.reply_buffer.clear();
             set_text(self.reply, "");
         }
         if let Some(text) = effects.append_reply {
+            self.reply_buffer.push_str(&text);
             append_reply(self.reply, &text);
+        }
+        if effects.stop_narrator {
+            self.narrator.stop();
+        }
+        if effects.speak_finished && self.prefs.tts_enabled && !self.reply_buffer.trim().is_empty()
+        {
+            self.narrator.speak(
+                &self.prefs.tts_model,
+                self.prefs.voice.as_deref(),
+                &self.reply_buffer,
+            );
         }
         if effects.refresh {
             self.refresh();
@@ -478,7 +505,11 @@ impl Panel {
     }
 
     fn apply_preferences(&mut self, prefs: VoicePreferences) {
+        let should_evict = !prefs.tts_enabled || prefs.tts_model != self.prefs.tts_model;
         self.prefs = prefs;
+        if should_evict {
+            self.narrator.evict();
+        }
         self.dictation
             .configure(self.prefs.asr_enabled.then(|| self.prefs.asr_model.clone()));
         if self.prefs.asr_enabled && !self.ptt_registered {
@@ -505,6 +536,7 @@ impl Panel {
         if !self.prefs.asr_enabled || !matches!(self.state.phase, Phase::Ready) {
             return;
         }
+        self.narrator.stop();
         if self.dictation.begin(self.prefs.asr_model.clone()) {
             set_text(self.transcript, "録音中… (Ctrl + Space を離すと送信)");
             set_text(self.status, "録音中…");
@@ -556,6 +588,9 @@ impl Panel {
                 }
                 Err(err) => set_text(self.status, &err),
             }
+        }
+        if let Some(Err(error)) = self.narrator.poll() {
+            set_text(self.status, &error);
         }
         for _ in 0..64 {
             if matches!(self.state.phase, Phase::Offline) {
@@ -793,6 +828,7 @@ mod tests {
             effects,
             Effects {
                 status: Some("Pi failed".into()),
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -830,6 +866,7 @@ mod tests {
                 effects,
                 Effects {
                     status: Some("再接続中…".into()),
+                    stop_narrator: true,
                     refresh: true,
                     ..Default::default()
                 }
@@ -861,6 +898,7 @@ mod tests {
             Effects {
                 status: Some("再接続中…".into()),
                 window_title: Some("Pi Freefall [Drive]".into()),
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -881,6 +919,7 @@ mod tests {
             Effects {
                 status: Some("再接続中…".into()),
                 window_title: Some("Pi Freefall [Dry-run]".into()),
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -918,6 +957,7 @@ mod tests {
             failed,
             Effects {
                 status: Some("接続が切れました".into()),
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -933,6 +973,7 @@ mod tests {
                 status: Some("送信中…".into()),
                 clear_input: true,
                 clear_reply: true,
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -1009,6 +1050,7 @@ mod tests {
                 status: Some("送信中…".into()),
                 clear_input: false,
                 clear_reply: true,
+                stop_narrator: true,
                 refresh: true,
                 ..Default::default()
             }
@@ -1021,5 +1063,62 @@ mod tests {
         );
         assert_eq!(state.phase, Phase::Running);
         assert_eq!(ops.len(), 1);
+    }
+
+    #[test]
+    fn finished_from_running_triggers_narration_and_interruption_stops_narrator() {
+        let mut state = State::new();
+        let mut ops = Vec::new();
+
+        let ready = state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        assert_eq!(
+            ready,
+            Effects {
+                status: Some("送信できます".into()),
+                speak_finished: false,
+                refresh: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(state.phase, Phase::Ready);
+
+        let prompt = state.on_command(SUBMIT, || "hello".into(), dispatch(&mut ops, true));
+        assert!(prompt.stop_narrator);
+        assert!(!prompt.speak_finished);
+        assert_eq!(state.phase, Phase::Running);
+
+        let finished = state.on_event(PiEvent::Finished, dispatch(&mut ops, true));
+        assert_eq!(
+            finished,
+            Effects {
+                status: Some("送信できます".into()),
+                speak_finished: true,
+                refresh: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(state.phase, Phase::Ready);
+
+        let voice = state.submit_voice_prompt("こんにちは", dispatch(&mut ops, true));
+        assert!(voice.stop_narrator);
+        assert!(!voice.speak_finished);
+
+        let mode_switch = state.on_command(MODE_DRIVE, String::new, dispatch(&mut ops, true));
+        assert!(mode_switch.stop_narrator);
+        assert!(!mode_switch.speak_finished);
+
+        let stop = state.on_command(STOP, String::new, dispatch(&mut ops, true));
+        assert!(stop.stop_narrator);
+        assert!(!stop.speak_finished);
+
+        let disconnected = state.on_event(PiEvent::Disconnected, dispatch(&mut ops, true));
+        assert!(disconnected.stop_narrator);
+        assert!(!disconnected.speak_finished);
+        assert_eq!(state.phase, Phase::Offline);
+
+        let mut err_state = running_state();
+        let error = err_state.on_event(PiEvent::Error("boom".into()), dispatch(&mut ops, true));
+        assert!(error.stop_narrator);
+        assert!(!error.speak_finished);
     }
 }

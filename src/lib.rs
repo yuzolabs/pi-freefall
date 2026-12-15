@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod pi;
+pub mod playback;
 pub mod speech;
 
 use serde::{Deserialize, Serialize};
