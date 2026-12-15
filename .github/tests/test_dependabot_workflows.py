@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ import unittest
 import yaml
 
 
+BASH = shutil.which("bash") or "bash"
 GITHUB_DIRECTORY = Path(__file__).resolve().parents[1]
 AUTO_MERGE_WORKFLOW = yaml.safe_load(
     (GITHUB_DIRECTORY / "workflows/dependabot-auto-merge.yml").read_text()
@@ -47,7 +49,7 @@ class DependabotWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             gh = Path(directory) / "gh"
             gh.write_text(
-                "#!/usr/bin/env python3\n"
+                "#!/usr/bin/env python\n"
                 "import json, os, sys\n"
                 "args = sys.argv[1:]\n"
                 "if args[0] == 'api':\n"
@@ -57,7 +59,8 @@ class DependabotWorkflowTests(unittest.TestCase):
                 "elif args[:2] == ['pr', 'merge']:\n"
                 "    print('MERGE ' + json.dumps(args))\n"
                 "else:\n"
-                "    sys.exit('Unexpected gh command: ' + repr(args))\n"
+                "    sys.exit('Unexpected gh command: ' + repr(args))\n",
+                newline="\n",
             )
             gh.chmod(0o755)
             env = {
@@ -74,7 +77,7 @@ class DependabotWorkflowTests(unittest.TestCase):
                 "API_FAILURE": "1" if api_failure else "0",
             }
             return subprocess.run(
-                ["bash", "-c", AUTO_MERGE_JOB["steps"][step_index]["run"]],
+                [BASH, "-c", AUTO_MERGE_JOB["steps"][step_index]["run"]],
                 env=env, capture_output=True, text=True, check=False,
             )
 
@@ -176,7 +179,7 @@ class DependabotWorkflowTests(unittest.TestCase):
                 results = {name: {"result": "success"} for name in gate["needs"]}
                 results["semgrep"]["result"] = outcome
                 result = subprocess.run(
-                    ["bash", "-c", gate["steps"][0]["run"]],
+                    [BASH, "-c", gate["steps"][0]["run"]],
                     env={**os.environ, "CHECK_RESULTS": json.dumps(results)},
                     capture_output=True, text=True, check=False,
                 )
