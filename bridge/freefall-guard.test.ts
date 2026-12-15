@@ -210,3 +210,43 @@ test("unknown, missing or erroneous receipts stop mutations across turns", async
     assert.equal(s.prompts.length, 1);
   }
 });
+
+test("non-object tool inputs are blocked without throwing", async () => {
+  const s = session("drive");
+  for (const input of [null, "computer:local/w1ab", [window]]) {
+    blocked(await s.call("computer_read", input));
+    blocked(await s.call("computer_click", input));
+  }
+  assert.equal(s.prompts.length, 0);
+});
+
+test("closed applied receipt clears pending state", async () => {
+  const s = session("drive");
+  assert.equal(await s.call("computer_click", click), undefined);
+  s.result({ outcome: "closed", effect: "applied" });
+  s.start();
+  assert.equal(
+    await s.call("computer_window", { window, action: "claim" }),
+    undefined,
+  );
+  assert.equal(s.prompts.length, 2);
+});
+
+test("refused not-applied error clears pending while unknown error stops mutations", async () => {
+  const refused = session("drive");
+  assert.equal(await refused.call("computer_click", click), undefined);
+  refused.result({ outcome: "refused", effect: "not-applied" }, "a", true);
+  refused.start();
+  assert.equal(
+    await refused.call("computer_window", { window, action: "claim" }),
+    undefined,
+  );
+  assert.equal(refused.prompts.length, 2);
+
+  const unknown = session("drive");
+  assert.equal(await unknown.call("computer_click", click), undefined);
+  unknown.result({ outcome: "unknown", effect: "unknown" }, "a", true);
+  unknown.start();
+  blocked(await unknown.call("computer_window", { window, action: "claim" }));
+  assert.equal(unknown.prompts.length, 1);
+});

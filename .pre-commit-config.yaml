@@ -9,6 +9,12 @@ repos:
         language: system
         files: '(^Cargo\.(toml|lock)$|\.rs$|^package\.json$)'
         pass_filenames: false
+      - id: check-bridge
+        name: Check TypeScript bridge
+        entry: bun run check:bridge
+        language: system
+        pass_filenames: false
+        files: '^(bridge/|biome\.json$|tsconfig\.json$|package\.json$|bun\.lock$)'
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # frozen: v6.0.0

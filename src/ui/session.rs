@@ -1,4 +1,4 @@
-use pi_freefall::pi::{PiClient, PiEvent};
+use pi_freefall::pi::{Mode, PiClient, PiEvent};
 use std::{
     sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
@@ -8,7 +8,7 @@ pub(super) enum Command {
     Prompt(String),
     Confirm(String, bool),
     Stop,
-    Restart(Sender<PiEvent>),
+    Restart(Mode, Sender<PiEvent>),
 }
 
 pub(super) struct Session {
@@ -18,10 +18,10 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub fn start() -> Self {
+    pub fn start(mode: Mode) -> Self {
         let (commands, rx) = mpsc::channel();
         let (tx, events) = mpsc::channel();
-        let worker = thread::spawn(move || run_client(rx, tx));
+        let worker = thread::spawn(move || run_client(mode, rx, tx));
         Self {
             commands: Some(commands),
             events,
@@ -42,11 +42,11 @@ impl Session {
         let _ = self.send(Command::Stop);
     }
 
-    pub fn restart(&mut self) -> bool {
+    pub fn restart(&mut self, mode: Mode) -> bool {
         // Dropping the receiver also discards callbacks queued before restart.
         let (tx, events) = mpsc::channel();
         self.events = events;
-        self.send(Command::Restart(tx))
+        self.send(Command::Restart(mode, tx))
     }
 
     pub fn shutdown(self) {
@@ -63,10 +63,11 @@ impl Drop for Session {
     }
 }
 
-fn run_client(commands: Receiver<Command>, mut events: Sender<PiEvent>) {
+fn run_client(initial_mode: Mode, commands: Receiver<Command>, mut events: Sender<PiEvent>) {
+    let mut mode = initial_mode;
     loop {
         let callback = events.clone();
-        let mut client = match PiClient::start(move |event| {
+        let mut client = match PiClient::start(mode, move |event| {
             let _ = callback.send(event);
         }) {
             Ok(client) => Some(client),
@@ -82,9 +83,10 @@ fn run_client(commands: Receiver<Command>, mut events: Sender<PiEvent>) {
                     client = None;
                     continue;
                 }
-                Ok(Command::Restart(next)) => {
+                Ok(Command::Restart(next_mode, next_events)) => {
                     drop(client);
-                    events = next;
+                    mode = next_mode;
+                    events = next_events;
                     break;
                 }
                 Ok(Command::Prompt(text)) => match &client {

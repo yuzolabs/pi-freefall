@@ -10,7 +10,12 @@ function localWindow(value: unknown) {
   );
 }
 
-function permits(name: string, input: Record<string, unknown>) {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function permits(name: string, input: unknown) {
+  if (!isRecord(input)) return false;
   const only = (...fields: string[]) =>
     Object.keys(input).every((key) => fields.includes(key));
   switch (name) {
@@ -127,16 +132,16 @@ export default function freefallGuard(pi: ExtensionAPI) {
     )
       return;
     pending = "stopped";
-    if (event.isError) return;
     const receipt = event.structuredContent;
-    if (
-      receipt &&
-      typeof receipt === "object" &&
-      "effect" in receipt &&
-      "outcome" in receipt &&
+    if (!isRecord(receipt)) return;
+    const applied =
+      !event.isError &&
       receipt.effect === "applied" &&
-      (receipt.outcome === "delivered" || receipt.outcome === "observed")
-    )
-      pending = undefined;
+      (receipt.outcome === "delivered" ||
+        receipt.outcome === "observed" ||
+        receipt.outcome === "closed");
+    const refused =
+      receipt.effect === "not-applied" && receipt.outcome === "refused";
+    if (applied || refused) pending = undefined;
   });
 }
