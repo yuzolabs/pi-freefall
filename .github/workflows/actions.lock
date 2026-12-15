@@ -5,6 +5,8 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/dependabot-auto-merge.yml':
         - 'dependabot/fetch-metadata@v3.1.0'
+    '.github/workflows/rust.yml':
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/security-scan.yml':
         - 'actions/checkout@v7.0.1'
         - 'astral-sh/setup-uv@v10.4.2'

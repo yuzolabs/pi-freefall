@@ -55,7 +55,10 @@ def hook_stages(hook):
 class SecurityScannerVersionTests(unittest.TestCase):
     def test_hook_revisions_are_commits_with_frozen_release_comments(self):
         revisions = [line.strip() for line in PRE_COMMIT_TEXT.splitlines() if line.strip().startswith("rev:")]
-        self.assertEqual(len(revisions), len(PRE_COMMIT["repos"]))
+        remote_repos = [repo for repo in PRE_COMMIT["repos"] if repo["repo"] != "local"]
+        self.assertEqual(len(revisions), len(remote_repos))
+        for repo in remote_repos:
+            hook_release(repo["repo"])
         for revision in revisions:
             self.assertRegex(revision, r"^rev: [0-9a-f]{40} # frozen: v\d+\.\d+\.\d+$")
 
