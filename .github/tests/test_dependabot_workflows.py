@@ -12,7 +12,61 @@ import unittest
 import yaml
 
 
-BASH = shutil.which("bash") or "bash"
+def _is_usable_windows_bash(candidate):
+    """Reject WSL shims and non-GNU shells (such as BusyBox ash) on Windows."""
+    try:
+        paths = (os.path.abspath(candidate), candidate.resolve())
+    except OSError:
+        paths = (os.path.abspath(candidate),)
+    for raw in paths:
+        normalized = os.path.normcase(str(raw))
+        if "\\windows\\system32\\" in normalized or "\\microsoft\\windowsapps\\" in normalized:
+            return False
+    try:
+        probe = subprocess.run(
+            [str(candidate), "-c", 'set -euo pipefail; test -n "${BASH_VERSION:-}" && : <<< ""'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
+def resolve_bash():
+    """Return a usable Bash path, avoiding Windows WSL shims and non-GNU shells."""
+    executable = "bash.exe" if os.name == "nt" else "bash"
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        cleaned = entry.strip('"') if os.name == "nt" else entry
+        if not cleaned:
+            continue
+        candidate = Path(cleaned) / executable
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if os.name == "nt" and not _is_usable_windows_bash(candidate):
+            continue
+        return str(candidate)
+
+    if os.name == "nt":
+        candidates = []
+        git = shutil.which("git")
+        if git:
+            for parent in Path(git).resolve().parents[:3]:
+                candidates.extend((parent / "bin/bash.exe", parent / "usr/bin/bash.exe"))
+        program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        candidates.append(Path(program_files) / "Git/bin/bash.exe")
+        for candidate in candidates:
+            if candidate.is_file() and _is_usable_windows_bash(candidate):
+                return str(candidate)
+
+    return "bash"
+
+
+BASH = resolve_bash()
 GITHUB_DIRECTORY = Path(__file__).resolve().parents[1]
 AUTO_MERGE_WORKFLOW = yaml.safe_load(
     (GITHUB_DIRECTORY / "workflows/dependabot-auto-merge.yml").read_text()
@@ -49,7 +103,7 @@ class DependabotWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             gh = Path(directory) / "gh"
             gh.write_text(
-                "#!/usr/bin/env python\n"
+                ("#!/usr/bin/env python\n" if os.name == "nt" else "#!/usr/bin/env python3\n") +
                 "import json, os, sys\n"
                 "args = sys.argv[1:]\n"
                 "if args[0] == 'api':\n"
@@ -78,7 +132,7 @@ class DependabotWorkflowTests(unittest.TestCase):
             }
             return subprocess.run(
                 [BASH, "-c", AUTO_MERGE_JOB["steps"][step_index]["run"]],
-                env=env, capture_output=True, text=True, check=False,
+                env=env, capture_output=True, encoding="utf-8", errors="replace", check=False,
             )
 
     def test_every_commit_page_is_verified(self):
@@ -181,7 +235,7 @@ class DependabotWorkflowTests(unittest.TestCase):
                 result = subprocess.run(
                     [BASH, "-c", gate["steps"][0]["run"]],
                     env={**os.environ, "CHECK_RESULTS": json.dumps(results)},
-                    capture_output=True, text=True, check=False,
+                    capture_output=True, encoding="utf-8", errors="replace", check=False,
                 )
                 self.assertEqual(result.returncode == 0, outcome == "success")
 
