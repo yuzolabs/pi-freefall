@@ -2,7 +2,7 @@ use super::{
     session::{Command, Session},
     *,
 };
-use pi_freefall::pi::PiEvent;
+use pi_freefall::pi::{Mode, PiEvent};
 use std::collections::VecDeque;
 use windows::{
     Win32::UI::Controls::*,
@@ -28,12 +28,13 @@ enum SessionOp {
     Prompt(String),
     Confirm(String, bool),
     Stop,
-    Restart,
+    Restart(Mode),
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Effects {
     status: Option<String>,
+    window_title: Option<String>,
     clear_input: bool,
     clear_reply: bool,
     append_reply: Option<String>,
@@ -45,12 +46,35 @@ struct Effects {
 
 struct State {
     phase: Phase,
+    mode: Mode,
 }
 
 impl State {
     fn new() -> Self {
         Self {
             phase: Phase::Connecting,
+            mode: Mode::Guide,
+        }
+    }
+
+    fn restart(&mut self, run: &mut impl FnMut(SessionOp) -> bool, mode_changed: bool) -> Effects {
+        let window_title = mode_changed.then(|| format!("Pi Freefall [{}]", self.mode.label()));
+        if run(SessionOp::Restart(self.mode)) {
+            self.phase = Phase::Connecting;
+            Effects {
+                status: Some("再接続中…".into()),
+                window_title,
+                refresh: true,
+                ..Default::default()
+            }
+        } else {
+            self.phase = Phase::Offline;
+            Effects {
+                status: Some("接続が切れました".into()),
+                window_title,
+                refresh: true,
+                ..Default::default()
+            }
         }
     }
 
@@ -134,22 +158,19 @@ impl State {
             return Effects::default();
         }
         match (&mut self.phase, id) {
-            (Phase::Offline, SUBMIT) | (_, STOP) => {
-                if run(SessionOp::Restart) {
-                    self.phase = Phase::Connecting;
-                    Effects {
-                        status: Some("再接続中…".into()),
-                        refresh: true,
-                        ..Default::default()
-                    }
-                } else {
-                    self.phase = Phase::Offline;
-                    Effects {
-                        status: Some("接続が切れました".into()),
-                        refresh: true,
-                        ..Default::default()
-                    }
+            (Phase::Offline, SUBMIT) | (_, STOP) => self.restart(&mut run, false),
+            (_, id @ (MODE_GUIDE | MODE_DRY_RUN | MODE_DRIVE)) => {
+                let next_mode = match id {
+                    MODE_GUIDE => Mode::Guide,
+                    MODE_DRY_RUN => Mode::DryRun,
+                    MODE_DRIVE => Mode::Drive,
+                    _ => unreachable!(),
+                };
+                if next_mode == self.mode {
+                    return Effects::default();
                 }
+                self.mode = next_mode;
+                self.restart(&mut run, true)
             }
             (Phase::Ready, SUBMIT) => {
                 let text = input();
@@ -311,6 +332,8 @@ impl Panel {
             SendMessageW(reply, EM_SETLIMITTEXT, Some(WPARAM(0)), None);
             let _ = SetFocus(Some(input));
         }
+        let state = State::new();
+        set_text(window, &format!("Pi Freefall [{}]", state.mode.label()));
         let panel = Self {
             window,
             input,
@@ -321,11 +344,15 @@ impl Panel {
             stop,
             allow,
             deny,
-            session: Session::start(),
-            state: State::new(),
+            session: Session::start(state.mode),
+            state,
         };
         panel.refresh();
         Ok(panel)
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.state.mode
     }
 
     fn refresh(&self) {
@@ -348,6 +375,9 @@ impl Panel {
     fn apply(&self, effects: Effects) {
         if let Some(status) = effects.status {
             set_text(self.status, &status);
+        }
+        if let Some(title) = effects.window_title {
+            set_text(self.window, &title);
         }
         if effects.clear_input {
             set_text(self.input, "");
@@ -410,7 +440,7 @@ fn run_op(session: &mut Session, op: SessionOp) -> bool {
             session.stop();
             true
         }
-        SessionOp::Restart => session.restart(),
+        SessionOp::Restart(mode) => session.restart(mode),
     }
 }
 
@@ -648,11 +678,14 @@ mod tests {
         ];
 
         for initial in phases {
-            let mut state = State { phase: initial };
+            let mut state = State {
+                phase: initial,
+                mode: Mode::Guide,
+            };
             let mut ops = Vec::new();
             let effects = state.on_command(STOP, String::new, dispatch(&mut ops, true));
             assert_eq!(state.phase, Phase::Connecting);
-            assert_eq!(ops, vec![SessionOp::Restart]);
+            assert_eq!(ops, vec![SessionOp::Restart(Mode::Guide)]);
             assert_eq!(
                 effects,
                 Effects {
@@ -662,6 +695,56 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn switching_mode_restarts_session_updates_title_and_discards_confirmations() {
+        let mut state = State {
+            phase: Phase::Confirm {
+                current: ("c1".into(), "first".into()),
+                queued: VecDeque::from([("c2".into(), "second".into())]),
+            },
+            mode: Mode::Guide,
+        };
+        let mut ops = Vec::new();
+
+        let same = state.on_command(MODE_GUIDE, String::new, dispatch(&mut ops, true));
+        assert_eq!(same, Effects::default());
+        assert!(ops.is_empty());
+
+        let effects = state.on_command(MODE_DRIVE, String::new, dispatch(&mut ops, true));
+        assert_eq!(state.mode, Mode::Drive);
+        assert_eq!(state.phase, Phase::Connecting);
+        assert_eq!(ops, vec![SessionOp::Restart(Mode::Drive)]);
+        assert_eq!(
+            effects,
+            Effects {
+                status: Some("再接続中…".into()),
+                window_title: Some("Pi Freefall [Drive]".into()),
+                refresh: true,
+                ..Default::default()
+            }
+        );
+
+        let dry_run = state.on_command(MODE_DRY_RUN, String::new, dispatch(&mut ops, true));
+        assert_eq!(state.mode, Mode::DryRun);
+        assert_eq!(state.phase, Phase::Connecting);
+        assert_eq!(
+            ops,
+            vec![
+                SessionOp::Restart(Mode::Drive),
+                SessionOp::Restart(Mode::DryRun),
+            ]
+        );
+        assert_eq!(
+            dry_run,
+            Effects {
+                status: Some("再接続中…".into()),
+                window_title: Some("Pi Freefall [Dry-run]".into()),
+                refresh: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -718,7 +801,7 @@ mod tests {
             ops,
             vec![
                 SessionOp::Prompt("hello".into()),
-                SessionOp::Restart,
+                SessionOp::Restart(Mode::Guide),
                 SessionOp::Prompt("hello".into()),
             ]
         );

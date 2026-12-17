@@ -2,6 +2,7 @@ mod panel;
 mod session;
 
 use panel::Panel;
+use pi_freefall::pi::Mode;
 use std::{cell::RefCell, mem::size_of};
 use windows::{
     Win32::{
@@ -16,6 +17,9 @@ use windows::{
 const TRAY: u32 = WM_APP + 1;
 const OPEN: usize = 101;
 const EXIT: usize = 102;
+const MODE_GUIDE: usize = 103;
+const MODE_DRY_RUN: usize = 104;
+const MODE_DRIVE: usize = 105;
 const STOP: usize = 3;
 const SUBMIT: usize = 4;
 const ALLOW: usize = 5;
@@ -59,7 +63,7 @@ pub fn run_tray() -> Result<()> {
         let hwnd = CreateWindowExW(
             ex_style,
             class.lpszClassName,
-            w!("Pi Freefall"),
+            w!("Pi Freefall [Guide]"),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -158,6 +162,12 @@ fn show_panel(hwnd: HWND) {
 }
 
 fn tray_menu(hwnd: HWND) -> Result<()> {
+    let current = PANEL.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|panel| panel.as_ref().map(Panel::mode))
+            .unwrap_or_default()
+    });
     unsafe {
         let mut pos = POINT::default();
         GetCursorPos(&mut pos)?;
@@ -165,6 +175,21 @@ fn tray_menu(hwnd: HWND) -> Result<()> {
         let result = (|| {
             AppendMenuW(menu, MF_STRING, OPEN, w!("開く"))?;
             AppendMenuW(menu, MF_STRING, STOP, w!("緊急停止"))?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+            for (id, mode, label) in [
+                (MODE_GUIDE, Mode::Guide, w!("モード: Guide")),
+                (MODE_DRY_RUN, Mode::DryRun, w!("モード: Dry-run")),
+                (MODE_DRIVE, Mode::Drive, w!("モード: Drive")),
+            ] {
+                let flags = MF_STRING
+                    | if current == mode {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                AppendMenuW(menu, flags, id, label)?;
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
             AppendMenuW(menu, MF_STRING, EXIT, w!("終了"))?;
             let _ = SetForegroundWindow(hwnd);
             let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pos.x, pos.y, Some(0), hwnd, None);

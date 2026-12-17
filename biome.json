@@ -1,0 +1,4 @@
+{
+  "formatter": { "indentStyle": "space" },
+  "files": { "includes": ["bridge/**/*.ts"] }
+}
