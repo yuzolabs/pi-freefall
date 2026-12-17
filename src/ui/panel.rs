@@ -1,3 +1,4 @@
+mod app_notes;
 mod settings;
 
 use super::{
@@ -53,8 +54,15 @@ struct Effects {
     hide_panel: bool,
 }
 
+enum NoteScope {
+    None,
+    Pending(String),
+    Active,
+}
+
 struct State {
     reply_buffer: String,
+    notes: NoteScope,
     phase: Phase,
     mode: Mode,
 }
@@ -63,12 +71,14 @@ impl State {
     fn new() -> Self {
         Self {
             phase: Phase::Connecting,
+            notes: NoteScope::None,
             mode: Mode::Guide,
             reply_buffer: String::new(),
         }
     }
 
     fn restart(&mut self, run: &mut impl FnMut(SessionOp) -> bool, mode_changed: bool) -> Effects {
+        self.notes = NoteScope::None;
         let window_title = mode_changed.then(|| format!("Pi Freefall [{}]", self.mode.label()));
         if run(SessionOp::Restart(self.mode)) {
             self.phase = Phase::Connecting;
@@ -140,7 +150,25 @@ impl State {
         if matches!(self.phase, Phase::Offline) {
             return Effects::default();
         }
+        if matches!(event, PiEvent::Error(_) | PiEvent::Disconnected) {
+            self.notes = NoteScope::None;
+        }
         match (&mut self.phase, event) {
+            (Phase::Connecting, PiEvent::Ready)
+                if let NoteScope::Pending(prompt) = &mut self.notes =>
+            {
+                let prompt = std::mem::take(prompt);
+                self.notes = NoteScope::Active;
+                self.send_prompt(prompt, false, &mut run)
+            }
+            (Phase::Running, PiEvent::Finished) if matches!(self.notes, NoteScope::Active) => {
+                let mut effects = self.restart(&mut run, false);
+                effects.speak_finished = !self.reply_buffer.trim().is_empty();
+                if !effects.speak_finished {
+                    effects.append_reply = Some("Pi の応答が空でした。再送信はしていません".into());
+                }
+                effects
+            }
             (_, PiEvent::Disconnected) => {
                 self.phase = Phase::Offline;
                 run(SessionOp::Stop);
@@ -216,6 +244,36 @@ impl State {
         }
     }
 
+    fn note_action(
+        &mut self,
+        action: std::result::Result<app_notes::Action, &'static str>,
+        run: &mut impl FnMut(SessionOp) -> bool,
+    ) -> Effects {
+        match action {
+            Ok(app_notes::Action::Run(prompt)) => {
+                let mut effects = self.restart(run, false);
+                if matches!(self.phase, Phase::Connecting) {
+                    self.notes = NoteScope::Pending(prompt);
+                    effects.clear_input = true;
+                    effects.clear_reply = true;
+                }
+                effects
+            }
+            Ok(app_notes::Action::Local(message)) => Effects {
+                status: Some("アプリ別メモ（ローカル）".into()),
+                clear_reply: true,
+                clear_input: true,
+                append_reply: Some(message),
+                stop_narrator: true,
+                ..Default::default()
+            },
+            Err(message) => Effects {
+                status: Some(message.into()),
+                ..Default::default()
+            },
+        }
+    }
+
     fn on_command(
         &mut self,
         raw: usize,
@@ -246,6 +304,11 @@ impl State {
                 let text = input();
                 if text.trim().is_empty() {
                     return Effects::default();
+                }
+                if let Some(args) = text.trim_start().strip_prefix("/notes")
+                    && (args.is_empty() || args.starts_with(' '))
+                {
+                    return self.note_action(app_notes::execute(args), &mut run);
                 }
                 if text.trim_start().starts_with('/') {
                     return Effects {
@@ -929,6 +992,53 @@ mod tests {
                 refresh: true,
                 ..Default::default()
             }
+        );
+    }
+
+    #[test]
+    fn notes_run_in_a_fresh_session_then_discard_context() {
+        let mut state = State::new();
+        let mut ops = vec![];
+        state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        state.note_action(
+            Ok(app_notes::Action::Run("private".into())),
+            &mut dispatch(&mut ops, true),
+        );
+        assert_eq!(ops, [SessionOp::Restart(Mode::Guide)]);
+        state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        let result = state.on_event(PiEvent::Finished, dispatch(&mut ops, true));
+        assert!(!result.speak_finished);
+        state.submit_voice_prompt("blocked", dispatch(&mut ops, true));
+        state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        state.submit_voice_prompt("通常", dispatch(&mut ops, true));
+        assert_eq!(
+            ops,
+            [
+                SessionOp::Restart(Mode::Guide),
+                SessionOp::Prompt("private".into()),
+                SessionOp::Restart(Mode::Guide),
+                SessionOp::Prompt("通常".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_cancels_pending_note_prompt() {
+        let mut state = State::new();
+        let mut ops = vec![];
+        state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        state.note_action(
+            Ok(app_notes::Action::Run("private".into())),
+            &mut dispatch(&mut ops, true),
+        );
+        state.on_command(STOP, String::new, dispatch(&mut ops, true));
+        state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+        assert_eq!(
+            ops,
+            [
+                SessionOp::Restart(Mode::Guide),
+                SessionOp::Restart(Mode::Guide)
+            ]
         );
     }
 
