@@ -1,4 +1,5 @@
 mod dictation;
+mod narrator;
 mod panel;
 mod session;
 
@@ -112,6 +113,7 @@ pub fn run_tray() -> Result<()> {
             }
             let _ = UnregisterHotKey(Some(hwnd), PTT);
             let _ = DestroyWindow(hwnd);
+            panel.narrator.shutdown();
             panel.dictation.shutdown();
             panel.session.shutdown();
         };
@@ -153,6 +155,7 @@ pub fn run_tray() -> Result<()> {
         let _ = UnregisterHotKey(Some(hwnd), PTT);
         let _ = DestroyWindow(hwnd);
         if let Some(panel) = PANEL.take() {
+            panel.narrator.shutdown();
             panel.dictation.shutdown();
             panel.session.shutdown();
         }
