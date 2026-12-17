@@ -1,10 +1,14 @@
 mod settings;
 
 use super::{
+    dictation,
     session::{Command, Session},
     *,
 };
-use pi_freefall::pi::{Mode, PiEvent};
+use pi_freefall::{
+    VoicePreferences,
+    pi::{Mode, PiEvent},
+};
 use std::collections::VecDeque;
 use windows::{
     Win32::UI::Controls::*,
@@ -79,6 +83,48 @@ impl State {
                 ..Default::default()
             }
         }
+    }
+
+    fn send_prompt(
+        &mut self,
+        text: String,
+        clear_input: bool,
+        run: &mut impl FnMut(SessionOp) -> bool,
+    ) -> Effects {
+        if run(SessionOp::Prompt(text)) {
+            self.phase = Phase::Running;
+            Effects {
+                status: Some("送信中…".into()),
+                clear_input,
+                clear_reply: true,
+                refresh: true,
+                ..Default::default()
+            }
+        } else {
+            self.phase = Phase::Offline;
+            Effects {
+                status: Some("接続が切れました".into()),
+                refresh: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    fn submit_voice_prompt(
+        &mut self,
+        raw: &str,
+        mut run: impl FnMut(SessionOp) -> bool,
+    ) -> Effects {
+        if !matches!(self.phase, Phase::Ready) {
+            return Effects::default();
+        }
+        let Some(prompt) = dictation::voice_prompt(raw) else {
+            return Effects {
+                status: Some("空またはコマンドの音声入力を無視しました".into()),
+                ..Default::default()
+            };
+        };
+        self.send_prompt(prompt.to_owned(), false, &mut run)
     }
 
     fn on_event(&mut self, event: PiEvent, mut run: impl FnMut(SessionOp) -> bool) -> Effects {
@@ -186,23 +232,7 @@ impl State {
                         ..Default::default()
                     };
                 }
-                if run(SessionOp::Prompt(text)) {
-                    self.phase = Phase::Running;
-                    Effects {
-                        status: Some("送信中…".into()),
-                        clear_input: true,
-                        clear_reply: true,
-                        refresh: true,
-                        ..Default::default()
-                    }
-                } else {
-                    self.phase = Phase::Offline;
-                    Effects {
-                        status: Some("接続が切れました".into()),
-                        refresh: true,
-                        ..Default::default()
-                    }
-                }
+                self.send_prompt(text, true, &mut run)
             }
             (Phase::Confirm { current, queued }, id)
                 if id == ALLOW || id == DENY || id == CANCEL =>
@@ -246,9 +276,13 @@ impl State {
 
 pub(super) struct Panel {
     pub session: Session,
+    pub dictation: dictation::Dictation,
     state: State,
     settings: settings::Settings,
+    prefs: VoicePreferences,
+    ptt_registered: bool,
     window: HWND,
+    transcript: HWND,
     input: HWND,
     reply: HWND,
     status: HWND,
@@ -330,10 +364,11 @@ impl Panel {
         let question = edit(224, 64, ES_READONLY)?;
         let deny = button(w!("拒否"), DENY, 370, 295, 95)?;
         let allow = button(w!("許可"), ALLOW, 473, 295, 95)?;
-        let input = edit(333, 80, ES_WANTRETURN)?;
-        let submit = button(w!("送信"), SUBMIT, 473, 425, 95)?;
-        let stop = button(w!("停止"), STOP, 370, 425, 95)?;
-        button(w!("終了"), EXIT, 12, 425, 75)?;
+        let transcript = edit(333, 56, ES_READONLY)?;
+        let input = edit(397, 80, ES_WANTRETURN)?;
+        let submit = button(w!("送信"), SUBMIT, 473, 489, 95)?;
+        let stop = button(w!("停止"), STOP, 370, 489, 95)?;
+        button(w!("終了"), EXIT, 12, 489, 75)?;
         let hint = if hotkey {
             w!("緊急停止: Ctrl + Alt + Esc")
         } else {
@@ -345,7 +380,7 @@ impl Panel {
             hint,
             0,
             Default::default(),
-            [100, 432, 265, 24],
+            [100, 496, 265, 24],
         )?;
         unsafe {
             SendMessageW(reply, EM_SETLIMITTEXT, Some(WPARAM(0)), None);
@@ -354,8 +389,16 @@ impl Panel {
         let state = State::new();
         let settings = settings::Settings::create(window, toggle, reply)?;
         set_text(window, &format!("Pi Freefall [{}]", state.mode.label()));
-        let panel = Self {
+        let initial_prefs = match VoicePreferences::current() {
+            Ok(prefs) => prefs,
+            Err(error) => {
+                set_text(status, &error);
+                VoicePreferences::default()
+            }
+        };
+        let mut panel = Self {
             window,
+            transcript,
             input,
             reply,
             status,
@@ -365,10 +408,14 @@ impl Panel {
             allow,
             deny,
             session: Session::start(state.mode),
+            dictation: dictation::Dictation::start(),
             state,
             settings,
+            prefs: VoicePreferences::default(),
+            ptt_registered: false,
         };
         panel.refresh();
+        panel.apply_preferences(initial_prefs);
         Ok(panel)
     }
 
@@ -430,6 +477,40 @@ impl Panel {
         }
     }
 
+    fn apply_preferences(&mut self, prefs: VoicePreferences) {
+        self.prefs = prefs;
+        self.dictation
+            .configure(self.prefs.asr_enabled.then(|| self.prefs.asr_model.clone()));
+        if self.prefs.asr_enabled && !self.ptt_registered {
+            match unsafe {
+                RegisterHotKey(
+                    Some(self.window),
+                    PTT,
+                    MOD_CONTROL | MOD_NOREPEAT,
+                    VK_SPACE.0 as u32,
+                )
+            } {
+                Ok(()) => self.ptt_registered = true,
+                Err(_) => set_text(self.status, "音声入力キー (Ctrl + Space) を登録できません"),
+            }
+        } else if !self.prefs.asr_enabled && self.ptt_registered {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.window), PTT);
+            }
+            self.ptt_registered = false;
+        }
+    }
+
+    pub fn start_dictation(&mut self) {
+        if !self.prefs.asr_enabled || !matches!(self.state.phase, Phase::Ready) {
+            return;
+        }
+        if self.dictation.begin(self.prefs.asr_model.clone()) {
+            set_text(self.transcript, "録音中… (Ctrl + Space を離すと送信)");
+            set_text(self.status, "録音中…");
+        }
+    }
+
     pub fn command(&mut self, raw: usize) {
         if self.settings.command(raw) {
             return;
@@ -438,16 +519,44 @@ impl Panel {
             self.settings.close();
         }
         let input = self.input;
+        let prev_mode = self.state.mode;
         let effects = self.state.on_command(
             raw,
             || read_window_text(input),
             |op| run_op(&mut self.session, op),
         );
+        if raw == STOP || self.state.mode != prev_mode {
+            self.dictation.cancel();
+        }
         self.apply(effects);
     }
 
     pub fn poll(&mut self) {
-        let _ = self.settings.poll();
+        if let Some(prefs) = self.settings.poll() {
+            self.apply_preferences(prefs);
+        }
+        if self.dictation.recording() {
+            let held = unsafe {
+                (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0)
+                    && (GetAsyncKeyState(VK_SPACE.0 as i32) as u16 & 0x8000 != 0)
+            };
+            if !held {
+                self.dictation.release();
+                set_text(self.status, "音声を認識中…");
+            }
+        }
+        if let Some(outcome) = self.dictation.poll() {
+            match outcome {
+                Ok(raw) => {
+                    set_text(self.transcript, &raw);
+                    let effects = self
+                        .state
+                        .submit_voice_prompt(&raw, |op| run_op(&mut self.session, op));
+                    self.apply(effects);
+                }
+                Err(err) => set_text(self.status, &err),
+            }
+        }
         for _ in 0..64 {
             if matches!(self.state.phase, Phase::Offline) {
                 break;
@@ -863,5 +972,54 @@ mod tests {
         );
         assert_eq!(state.phase, Phase::Ready);
         assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn voice_prompt_submits_japanese_without_clearing_input_and_ignores_invalid_or_non_ready() {
+        let mut state = State::new();
+        let mut ops = Vec::new();
+
+        assert_eq!(
+            state.submit_voice_prompt("こんにちは", dispatch(&mut ops, true)),
+            Effects::default()
+        );
+        assert_eq!(state.phase, Phase::Connecting);
+        assert!(ops.is_empty());
+
+        let _ = state.on_event(PiEvent::Ready, dispatch(&mut ops, true));
+
+        for invalid in ["", "　\n", " /quit", "\n/new", "a\0b"] {
+            let effects = state.submit_voice_prompt(invalid, dispatch(&mut ops, true));
+            assert_eq!(
+                effects,
+                Effects {
+                    status: Some("空またはコマンドの音声入力を無視しました".into()),
+                    ..Default::default()
+                }
+            );
+            assert_eq!(state.phase, Phase::Ready);
+        }
+        assert!(ops.is_empty());
+
+        let sent = state.submit_voice_prompt("　こんにちは。\n", dispatch(&mut ops, true));
+        assert_eq!(state.phase, Phase::Running);
+        assert_eq!(
+            sent,
+            Effects {
+                status: Some("送信中…".into()),
+                clear_input: false,
+                clear_reply: true,
+                refresh: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(ops, vec![SessionOp::Prompt("こんにちは。".into())]);
+
+        assert_eq!(
+            state.submit_voice_prompt("無視される入力", dispatch(&mut ops, true)),
+            Effects::default()
+        );
+        assert_eq!(state.phase, Phase::Running);
+        assert_eq!(ops.len(), 1);
     }
 }

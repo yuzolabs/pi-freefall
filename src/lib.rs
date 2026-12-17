@@ -1,3 +1,4 @@
+pub mod capture;
 pub mod pi;
 pub mod speech;
 
