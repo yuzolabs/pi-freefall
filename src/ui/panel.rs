@@ -1,4 +1,5 @@
 mod app_notes;
+mod routines;
 mod settings;
 
 use super::{
@@ -104,15 +105,40 @@ impl State {
     fn send_prompt(
         &mut self,
         text: String,
-        clear_input: bool,
+        typed: bool,
         run: &mut impl FnMut(SessionOp) -> bool,
     ) -> Effects {
+        let text = match routines::resolve(&text, typed) {
+            Some(Ok(routines::Outcome::Prompt(prompt))) => prompt,
+            Some(Ok(routines::Outcome::Local(reply))) => {
+                return Effects {
+                    clear_input: true,
+                    clear_reply: true,
+                    append_reply: Some(reply),
+                    status: Some("ルーチン管理（ローカル）".into()),
+                    ..Default::default()
+                };
+            }
+            Some(Err(error)) => {
+                return Effects {
+                    status: Some(error.into()),
+                    ..Default::default()
+                };
+            }
+            None if text.trim_start().starts_with('/') => {
+                return Effects {
+                    status: Some("スラッシュコマンドは無効です".into()),
+                    ..Default::default()
+                };
+            }
+            None => text,
+        };
         if run(SessionOp::Prompt(text)) {
             self.reply_buffer.clear();
             self.phase = Phase::Running;
             Effects {
                 status: Some("送信中…".into()),
-                clear_input,
+                clear_input: typed,
                 clear_reply: true,
                 stop_narrator: true,
                 refresh: true,
@@ -309,12 +335,6 @@ impl State {
                     && (args.is_empty() || args.starts_with(' '))
                 {
                     return self.note_action(app_notes::execute(args), &mut run);
-                }
-                if text.trim_start().starts_with('/') {
-                    return Effects {
-                        status: Some("スラッシュコマンドは無効です".into()),
-                        ..Default::default()
-                    };
                 }
                 self.send_prompt(text, true, &mut run)
             }
@@ -1040,6 +1060,21 @@ mod tests {
                 SessionOp::Restart(Mode::Guide)
             ]
         );
+    }
+
+    #[test]
+    fn invalid_routine_commands_never_reach_pi() {
+        let mut state = State::new();
+        state.phase = Phase::Ready;
+        let mut ops = Vec::new();
+        for text in ["/routine save 朝", "/routine unknown"] {
+            let effects = state.on_command(SUBMIT, || text.into(), dispatch(&mut ops, true));
+            assert!(effects.status.is_some());
+            assert!(!effects.clear_input);
+        }
+        state.submit_voice_prompt("/routine save 朝 予定", dispatch(&mut ops, true));
+        assert_eq!(state.phase, Phase::Ready);
+        assert!(ops.is_empty());
     }
 
     #[test]
