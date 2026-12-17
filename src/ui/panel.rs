@@ -1,4 +1,5 @@
 mod app_notes;
+mod browser_shortcuts;
 mod routines;
 mod settings;
 
@@ -133,6 +134,18 @@ impl State {
             }
             None => text,
         };
+        if let Some(reply) = browser_shortcuts::guidance(self.mode, &text) {
+            self.reply_buffer.clone_from(&reply);
+            return Effects {
+                status: Some("ブラウザ操作の案内（未実行）".into()),
+                clear_input: typed,
+                clear_reply: true,
+                append_reply: Some(reply),
+                stop_narrator: true,
+                speak_finished: true,
+                ..Default::default()
+            };
+        }
         if run(SessionOp::Prompt(text)) {
             self.reply_buffer.clear();
             self.phase = Phase::Running;
@@ -1075,6 +1088,32 @@ mod tests {
         state.submit_voice_prompt("/routine save 朝 予定", dispatch(&mut ops, true));
         assert_eq!(state.phase, Phase::Ready);
         assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn browser_guidance_stays_local_for_text_and_voice() {
+        let mut state = State {
+            mode: Mode::Guide,
+            phase: Phase::Ready,
+            ..State::new()
+        };
+        let typed = state.on_command(SUBMIT, || "Next Tab".into(), |_| panic!());
+        assert!(typed.clear_input && typed.clear_reply && typed.speak_finished);
+        assert_eq!(
+            typed.append_reply.as_deref(),
+            Some(state.reply_buffer.as_str())
+        );
+        assert!(state.reply_buffer.contains("Ctrl+Tab"));
+        state.mode = Mode::DryRun;
+        let spoken = state.submit_voice_prompt("ページ内検索", |_| panic!());
+        assert!(!spoken.clear_input);
+        assert!(
+            spoken
+                .append_reply
+                .unwrap()
+                .contains("Ctrl+F を押す操作です（未実行）")
+        );
+        assert_eq!(state.phase, Phase::Ready);
     }
 
     #[test]
