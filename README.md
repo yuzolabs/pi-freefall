@@ -1,48 +1,63 @@
-# my-repository-template
+# pi-freefall
 
-AI コーディングエージェント（Pi）での開発を前提にしたリポジトリテンプレートです。セキュリティスキャン、Dependabot による依存更新、Markdown の lint を備えています。
+Windows x64 日本語環境向けの Pi デスクトップ操作・音声対話クライアントです。
 
 ## 前提条件
 
-開発には以下のツールが必要です。
+実行と開発には以下の環境が必要です。
 
-- Git
-- Bun
-- uv
-- Pi
+- Windows x64（日本語版）
+- Rust（stable MSVC ツールチェーン）および Windows SDK
+- Node.js と認証済みの npm 版 Pi（1.10.0）
+- `pi-agent-computer-use` 拡張機能（検証済み: 0.2.6）
+
+```powershell
+pi install npm:pi-agent-computer-use
+```
 
 Pi はホスト上で直接動作します。隔離用のコンテナは提供していません。外部への通信やファイル操作の制限は、Pi 側の権限設定で行います。
 
-## テンプレートの使い始め方
+## 起動方法
 
-1. GitHub のリポジトリ画面で「Use this template」から「Create a new repository」を選択し、新しいリポジトリ（例: `my-app`）を作成します。
-2. 作成したリポジトリをクローンします。
+リポジトリのルートで次のコマンドを実行して起動します。
 
-   ```bash
-   git clone https://github.com/your-org/my-app.git
-   cd my-app
-   ```
+```powershell
+cargo run --locked
+```
 
-3. クローンしたディレクトリで初期設定コマンドを実行し、`my-repository-template` をリポジトリ名に置換して依存関係をインストールします。
+`src/pi.rs` に従い、起動時に以下の拡張機能を探索します。
 
-   ```bash
-   REPO_NAME=$(basename "$(git rev-parse --show-toplevel)")
-   sed -i "s/my-repository-template/$REPO_NAME/g" package.json pyproject.toml bun.lock uv.lock
-   bun install --frozen-lockfile
-   uv sync --locked
-   uv run prek install
-   ```
+- `pi-agent-computer-use`: `COMPUTER_USE_EXTENSION` の指定、または `PI_CODING_AGENT_DIR`（未設定時は `~/.pi/agent`）配下の `npm/node_modules/pi-agent-computer-use/src/index.ts`
+- `bridge/freefall-guard.ts`: `FREEFALL_GUARD_EXTENSION` の指定、実行ファイルの親ディレクトリ（最大 4 階層上まで）、カレントディレクトリ、またはビルド時のマニフェストディレクトリ配下（配布・移動時は `bridge/freefall-guard.ts` の同梱が必要です）
 
-   macOS 標準の BSD sed を使う場合は、`sed -i ''` と指定してください。`prek` は uv の dev グループに含まれるため、`uv run prek install` で実行します。
+## モードと基本操作
+
+トレイアイコンの右クリックやウィンドウから次の 3 つのモードを切り替えられます。
+
+- Guide: 画面を読み取り、次にユーザーが取るべき操作手順を案内します（操作は実行しません）。
+- Dry-run: 画面を読み取り、実行予定の操作案を説明します（操作は実行しません）。
+- Drive: ウィンドウを操作します。変更操作（`computer_window`、`computer_click`、`computer_type`）のたびに確認を求めます。実行できるのは単発クリックと単行入力のみで、操作対象がメモ帳とは限りません。
+
+緊急停止したい場合は `Ctrl+Alt+Esc` を押してください。システムトレイの右クリックからウィンドウの表示・終了やモード切替も行えます。
+
+## 音声機能（任意）
+
+音声入力（ASR）と音声合成（TTS）を利用する場合は、公式の [speech.cpp](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.18.1)（v0.18.1、Windows x64 ZIP）を検証して配置し、環境変数 `SPEECH_EXECUTABLE` に実行ファイルのパスを指定します。
+
+- 音声設定画面で ASR と TTS を独立して選択できます（既定モデル: `qwen3-asr-0.6b` / `qwen3-tts-0.6b`、初期状態は無効）。
+- 設定画面からモデルをダウンロード・検証して保存できます。
+- `Ctrl+Space` を押しながら話し、キーを離すと認識結果が自動送信されます。
+- 音声認識・音声合成自体はローカルで処理されますが、画面の読み取り結果や発話テキストは Pi モデルに送信される場合があります。
 
 ## 検証
 
 変更後は次のコマンドで品質と動作を確認できます。
 
-- `bun run check` は `lint:md`、`lint:docs`、`test` を順に実行します。
+- `bun install --frozen-lockfile` で依存関係をインストールしたうえで、`bun run check` を実行すると `lint:md`、`lint:docs`、`test`、`check:rust`、`check:bridge` が順に実行されます。
   - `lint:md` は markdownlint-cli2 で Markdown 全体を検査します。
   - `lint:docs` は textlint で `README.md`、`AGENTS.md`、`docs` 配下の日本語文書を検査します。
   - `test` は `.github/tests` の Python テストを実行します。
+- `cargo build --locked` でバイナリをビルドしたあと、`python tests/windows_smoke.py`（または `uv run python tests/windows_smoke.py`）で Windows スモークテストを実行できます。
 - `uv run prek run --all-files` は Git フック（gitleaks、Semgrep、zizmor など）を全ファイルに対して実行します。
 
 AI エージェント向けの作業手順と完了の条件は [AGENTS.md](AGENTS.md) にあります。
