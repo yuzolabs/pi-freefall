@@ -54,6 +54,7 @@ struct Effects {
 }
 
 struct State {
+    reply_buffer: String,
     phase: Phase,
     mode: Mode,
 }
@@ -63,6 +64,7 @@ impl State {
         Self {
             phase: Phase::Connecting,
             mode: Mode::Guide,
+            reply_buffer: String::new(),
         }
     }
 
@@ -96,6 +98,7 @@ impl State {
         run: &mut impl FnMut(SessionOp) -> bool,
     ) -> Effects {
         if run(SessionOp::Prompt(text)) {
+            self.reply_buffer.clear();
             self.phase = Phase::Running;
             Effects {
                 status: Some("送信中…".into()),
@@ -159,11 +162,16 @@ impl State {
                 }
             }
             (Phase::Connecting, PiEvent::Ready) | (Phase::Running, PiEvent::Finished) => {
-                let speak_finished = matches!(self.phase, Phase::Running);
+                let finished = matches!(self.phase, Phase::Running);
+                let empty_reply = finished && self.reply_buffer.trim().is_empty();
                 self.phase = Phase::Ready;
                 Effects {
-                    status: Some("送信できます".into()),
-                    speak_finished,
+                    status: Some(if empty_reply {
+                        "Pi の応答が空でした。再送信はしていません".into()
+                    } else {
+                        "送信できます".into()
+                    }),
+                    speak_finished: finished && !empty_reply,
                     refresh: true,
                     ..Default::default()
                 }
@@ -176,10 +184,13 @@ impl State {
                 status: Some(tool),
                 ..Default::default()
             },
-            (Phase::Running, PiEvent::Text(text)) => Effects {
-                append_reply: Some(text),
-                ..Default::default()
-            },
+            (Phase::Running, PiEvent::Text(text)) => {
+                self.reply_buffer.push_str(&text);
+                Effects {
+                    append_reply: Some(text),
+                    ..Default::default()
+                }
+            }
             (Phase::Connecting | Phase::Ready, PiEvent::Confirm { id, .. }) => {
                 run(SessionOp::Confirm(id, false));
                 Effects::default()
@@ -291,7 +302,6 @@ pub(super) struct Panel {
     state: State,
     settings: settings::Settings,
     prefs: VoicePreferences,
-    reply_buffer: String,
     ptt_registered: bool,
     window: HWND,
     transcript: HWND,
@@ -425,7 +435,6 @@ impl Panel {
             state,
             settings,
             prefs: VoicePreferences::default(),
-            reply_buffer: String::new(),
             ptt_registered: false,
         };
         panel.refresh();
@@ -468,22 +477,19 @@ impl Panel {
             set_text(self.input, "");
         }
         if effects.clear_reply {
-            self.reply_buffer.clear();
             set_text(self.reply, "");
         }
         if let Some(text) = effects.append_reply {
-            self.reply_buffer.push_str(&text);
             append_reply(self.reply, &text);
         }
         if effects.stop_narrator {
             self.narrator.stop();
         }
-        if effects.speak_finished && self.prefs.tts_enabled && !self.reply_buffer.trim().is_empty()
-        {
+        if effects.speak_finished && self.prefs.tts_enabled {
             self.narrator.speak(
                 &self.prefs.tts_model,
                 self.prefs.voice.as_deref(),
-                &self.reply_buffer,
+                &self.state.reply_buffer,
             );
         }
         if effects.refresh {
@@ -856,7 +862,7 @@ mod tests {
         for initial in phases {
             let mut state = State {
                 phase: initial,
-                mode: Mode::Guide,
+                ..State::new()
             };
             let mut ops = Vec::new();
             let effects = state.on_command(STOP, String::new, dispatch(&mut ops, true));
@@ -881,7 +887,7 @@ mod tests {
                 current: ("c1".into(), "first".into()),
                 queued: VecDeque::from([("c2".into(), "second".into())]),
             },
-            mode: Mode::Guide,
+            ..State::new()
         };
         let mut ops = Vec::new();
 
@@ -1066,6 +1072,31 @@ mod tests {
     }
 
     #[test]
+    fn empty_reply_after_a_normal_turn_neither_replays_work_nor_speaks() {
+        let mut state = running_state();
+        let mut ops = Vec::new();
+        state.on_event(PiEvent::Text("回答".into()), dispatch(&mut ops, true));
+        state.on_event(PiEvent::Finished, dispatch(&mut ops, true));
+
+        for delta in [None, Some("　\n")] {
+            state.on_command(SUBMIT, || "次".into(), dispatch(&mut ops, true));
+            state.on_event(
+                PiEvent::Tool("computer_click".into()),
+                dispatch(&mut ops, true),
+            );
+            if let Some(text) = delta {
+                state.on_event(PiEvent::Text(text.into()), dispatch(&mut ops, true));
+            }
+            let effects = state.on_event(PiEvent::Finished, dispatch(&mut ops, true));
+            assert!(effects.status.unwrap().contains("応答が空"));
+            assert!(!effects.speak_finished);
+            assert_eq!(state.phase, Phase::Ready);
+            assert_eq!(ops, [SessionOp::Prompt("次".into())]);
+            ops.clear();
+        }
+    }
+
+    #[test]
     fn finished_from_running_triggers_narration_and_interruption_stops_narrator() {
         let mut state = State::new();
         let mut ops = Vec::new();
@@ -1087,6 +1118,7 @@ mod tests {
         assert!(!prompt.speak_finished);
         assert_eq!(state.phase, Phase::Running);
 
+        state.on_event(PiEvent::Text("回答".into()), dispatch(&mut ops, true));
         let finished = state.on_event(PiEvent::Finished, dispatch(&mut ops, true));
         assert_eq!(
             finished,

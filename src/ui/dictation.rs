@@ -178,9 +178,33 @@ fn transcribe(
     check()?;
     let samples = capture::record(&job.signals.released)?;
     check()?;
-    if samples.is_empty() {
-        return Ok(String::new());
+    let result = transcribe_samples(&samples, || recognize(job, cache, &samples, check));
+    check()?;
+    result
+}
+
+fn transcribe_samples(
+    samples: &[i16],
+    recognize: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    if samples.iter().all(|&sample| sample == 0) {
+        return Err(
+            "マイクから音声が届いていません。入力デバイスとミュートを確認してください".into(),
+        );
     }
+    let text = recognize().map_err(|err| format!("音声認識に失敗しました: {err}"))?;
+    if text.trim().is_empty() {
+        return Err("音声を認識できませんでした。もう一度話してください".into());
+    }
+    Ok(text)
+}
+
+fn recognize(
+    job: &Job,
+    cache: &mut Option<(String, Worker)>,
+    samples: &[i16],
+    check: impl Fn() -> Result<(), String>,
+) -> Result<String, String> {
     if cache.as_ref().map(|(id, _)| id) != Some(&job.model) {
         *cache = None;
         *cache = Some((
@@ -202,7 +226,7 @@ fn transcribe(
                 }
             }
         });
-        let result = worker.recognize(&samples);
+        let result = worker.recognize(samples);
         drop(done);
         result
     });
@@ -214,7 +238,6 @@ fn transcribe(
     {
         *cache = None;
     }
-    check()?;
     result
 }
 
@@ -226,6 +249,28 @@ pub(super) fn voice_prompt(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_capture_skips_recognition() {
+        for samples in [&[][..], &[0; 1600]] {
+            let error = transcribe_samples(samples, || panic!("unexpected ASR")).unwrap_err();
+            assert!(error.contains("マイク"));
+        }
+    }
+
+    #[test]
+    fn quiet_audio_reaches_recognition_and_reports_missing_transcripts() {
+        let samples = &[0, -1, 0];
+        assert_eq!(
+            transcribe_samples(samples, || Ok("こんにちは".into())).unwrap(),
+            "こんにちは"
+        );
+        let error = transcribe_samples(samples, || Ok("　\n".into())).unwrap_err();
+        assert!(error.contains("認識できません"));
+        let error = transcribe_samples(samples, || Err("timeout".into())).unwrap_err();
+        assert!(error.contains("音声認識に失敗"));
+        assert!(error.contains("timeout"));
+    }
 
     #[test]
     fn sends_japanese_text_but_not_commands_or_empty_transcripts() {
