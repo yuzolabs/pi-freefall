@@ -20,6 +20,7 @@ WINDOW_CLASS = "PiFreefallWindow"
 OPEN = 101
 EXIT = 102
 MODE_DRY_RUN = 104
+MODE_DRIVE = 105
 STOP = 3
 SUBMIT = 4
 SETTINGS = 110
@@ -263,6 +264,61 @@ class WindowsSmokeTests(unittest.TestCase):
             description=f"zero surviving child processes for pid {proc.pid}",
         )
         self.assertEqual(child_pids(proc.pid), [])
+
+    def test_drive_is_exclusive_until_owner_exits(self) -> None:
+        def start_app():
+            config = tempfile.TemporaryDirectory()
+            self.addCleanup(config.cleanup)
+            proc = self._spawn(build_env(Path(config.name), GUARD_EXTENSION))
+            self.addCleanup(self._cleanup_proc, proc)
+            hwnd = wait_until(
+                lambda: find_main_window(proc.pid),
+                timeout=15.0,
+                description=f"PiFreefallWindow for pid {proc.pid}",
+                proc=proc,
+            )
+            post_close(hwnd)
+            status = wait_until(
+                lambda: find_status_control(hwnd),
+                timeout=5.0,
+                description="status STATIC control",
+                proc=proc,
+            )
+
+            def wait_for_mode(mode: str, *, refused: bool = False) -> None:
+                def settled() -> bool:
+                    if window_text(hwnd) != f"Pi Freefall [{mode}]":
+                        return False
+                    message = window_text(status)
+                    submit = user32.GetDlgItem(hwnd, SUBMIT)
+                    if not submit or not user32.IsWindowEnabled(submit):
+                        return False
+                    label = window_text(submit)
+                    if refused and label == "再接続":
+                        self.assertIn("別の Drive が実行中です", message)
+                        return True
+                    if label == "送信" and message.startswith("送信できます"):
+                        self.assertFalse(refused, f"Second app reached {mode} while owner was active")
+                        return True
+                    return False
+
+                wait_until(settled, timeout=35.0, description=f"{mode} for pid {proc.pid}", proc=proc)
+
+            wait_for_mode("Guide")
+            return proc, hwnd, wait_for_mode
+
+        owner, owner_hwnd, wait_owner = start_app()
+        post_command(owner_hwnd, MODE_DRIVE)
+        wait_owner("Drive")
+
+        second, second_hwnd, wait_second = start_app()
+        post_command(second_hwnd, MODE_DRIVE)
+        wait_second("Drive", refused=True)
+        self._assert_clean_exit(owner_hwnd, owner)
+
+        post_command(second_hwnd, SUBMIT)
+        wait_second("Drive")
+        self._assert_clean_exit(second_hwnd, second)
 
     def test_fails_closed_without_guard_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

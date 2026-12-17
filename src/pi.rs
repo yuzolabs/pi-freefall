@@ -244,6 +244,40 @@ mod job {
     }
 }
 
+#[cfg(windows)]
+fn acquire_drive_mutex() -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateMutexW,
+        },
+        core::HSTRING,
+    };
+
+    #[cfg(not(test))]
+    let name = HSTRING::from(r"Local\pi-freefall-drive");
+    #[cfg(test)]
+    let name = HSTRING::from(format!(
+        r"Local\pi-freefall-drive-test-{}",
+        std::process::id()
+    ));
+    unsafe {
+        let raw = CreateMutexW(None, false, &name).map_err(|e| {
+            io::Error::other(format!("Drive の排他制御を開始できませんでした: {e}"))
+        })?;
+        let status = GetLastError();
+        let handle = OwnedHandle::from_raw_handle(raw.0);
+        if status == ERROR_ALREADY_EXISTS {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "この Windows セッションでは別の Drive が実行中です。先にそちらを終了してください。",
+            ));
+        }
+        Ok(handle)
+    }
+}
+
 enum Outbound {
     Frame(Value),
     HandshakeComplete,
@@ -254,6 +288,8 @@ pub struct PiClient {
     child: Arc<Mutex<Child>>,
     #[cfg(windows)]
     job: Option<job::JobHandle>,
+    #[cfg(windows)]
+    _drive_mutex: Option<std::os::windows::io::OwnedHandle>,
     ready: Arc<AtomicBool>,
     tx: mpsc::Sender<Outbound>,
     writer: Option<thread::JoinHandle<()>>,
@@ -261,15 +297,19 @@ pub struct PiClient {
 
 impl PiClient {
     pub fn start(mode: Mode, on_event: impl Fn(PiEvent) + Send + 'static) -> io::Result<Self> {
-        Self::spawn(pi_command(mode)?, mode, on_event)
+        Self::spawn(|| pi_command(mode), mode, on_event)
     }
 
     fn spawn(
-        mut command: Command,
+        command: impl FnOnce() -> io::Result<Command>,
         mode: Mode,
         on_event: impl Fn(PiEvent) + Send + 'static,
     ) -> io::Result<Self> {
-        let mut child = command
+        #[cfg(windows)]
+        let drive_mutex = (mode == Mode::Drive)
+            .then(acquire_drive_mutex)
+            .transpose()?;
+        let mut child = command()?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -291,6 +331,8 @@ impl PiClient {
             child: Arc::new(Mutex::new(child)),
             #[cfg(windows)]
             job,
+            #[cfg(windows)]
+            _drive_mutex: drive_mutex,
             ready: ready.clone(),
             tx: tx.clone(),
             writer: None,
@@ -509,6 +551,29 @@ fn read_events(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_is_exclusive_until_client_drop_but_read_only_modes_can_coexist() {
+        let start = |mode| {
+            PiClient::spawn(
+                || {
+                    let mut command = Command::new("node");
+                    command.args(["-e", "process.stdin.resume()"]);
+                    Ok(command)
+                },
+                mode,
+                |_| {},
+            )
+        };
+        let drive = start(Mode::Drive).unwrap();
+        let _guide = start(Mode::Guide).unwrap();
+        let _dry_run = start(Mode::DryRun).unwrap();
+        let error = start(Mode::Drive).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        drop(drive);
+        let _next = start(Mode::Drive).unwrap();
+    }
 
     struct TempDir(PathBuf);
 
@@ -799,9 +864,13 @@ mod tests {
             });
         "#);
         let (tx, rx) = mpsc::channel();
-        let client = PiClient::spawn(command, Mode::Guide, move |event| {
-            let _ = tx.send(event);
-        })
+        let client = PiClient::spawn(
+            || Ok(command),
+            Mode::Guide,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
         .unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -846,9 +915,13 @@ mod tests {
             });
         "#);
         let (tx, rx) = mpsc::channel();
-        let client = PiClient::spawn(command, Mode::Guide, move |event| {
-            let _ = tx.send(event);
-        })
+        let client = PiClient::spawn(
+            || Ok(command),
+            Mode::Guide,
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
         .unwrap();
         let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(next(), PiEvent::Ready);
