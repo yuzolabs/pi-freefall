@@ -9,6 +9,7 @@ const success = { outcome: "delivered", effect: "applied" };
 function session(mode?: string, confirm = async () => true) {
   const hooks = new Map<string, (event: unknown, ctx: unknown) => unknown>();
   let active: string[] = [];
+  let controller = new AbortController();
   const prompts: string[] = [];
   const previous = process.env.FREEFALL_MODE;
   if (mode === undefined) delete process.env.FREEFALL_MODE;
@@ -31,6 +32,7 @@ function session(mode?: string, confirm = async () => true) {
     assert.ok(handler);
     return handler(event, {
       hasUI,
+      signal: controller.signal,
       ui: {
         setStatus: (key: string, value: string) => {
           assert.equal(key, "freefall-guard");
@@ -47,6 +49,8 @@ function session(mode?: string, confirm = async () => true) {
     });
   }
   emit("session_start");
+  emit("before_agent_start");
+  emit("agent_start");
   return {
     active,
     prompts,
@@ -55,10 +59,11 @@ function session(mode?: string, confirm = async () => true) {
       input: unknown,
       parentToolCallId?: string,
       hasUI = true,
+      toolCallId = "a",
     ) =>
       emit(
         "tool_call",
-        { toolName, input, parentToolCallId, toolCallId: "a" },
+        { toolName, input, parentToolCallId, toolCallId },
         hasUI,
       ),
     result: (structuredContent: unknown, toolCallId = "a", isError = false) =>
@@ -68,7 +73,18 @@ function session(mode?: string, confirm = async () => true) {
         structuredContent,
         isError,
       }),
-    start: () => emit("before_agent_start"),
+    abort: () => controller.abort(),
+    end: () => emit("agent_end"),
+    resume: () => {
+      controller = new AbortController();
+      emit("agent_start");
+    },
+    start: () => {
+      controller = new AbortController();
+      const prompt = emit("before_agent_start");
+      emit("agent_start");
+      return prompt;
+    },
   };
 }
 
@@ -209,6 +225,66 @@ test("unknown, missing or erroneous receipts stop mutations across turns", async
     assert.equal(await s.call("computer_read", { path: window }), undefined);
     assert.equal(s.prompts.length, 1);
   }
+});
+
+test("abort blocks observations and invalidates a late approval", async () => {
+  const s = session("drive");
+  const pending = s.call("computer_click", click);
+  s.abort();
+  blocked(await pending);
+  blocked(await s.call("computer_read", { path: window }));
+  blocked(await s.call("computer_click", click));
+  assert.equal(s.prompts.length, 1);
+  s.start();
+  assert.equal(await s.call("computer_click", click), undefined);
+});
+
+test("confirmation cannot authorize changed arguments", async () => {
+  const s = session("drive");
+  const input = { ...click };
+  const pending = s.call("computer_click", input);
+  input.target = "1:b";
+  blocked(await pending);
+});
+
+test("an old approval cannot authorize or clear a newer pending call", async () => {
+  const s = session("drive");
+  const stale = s.call("computer_click", click);
+  s.end();
+  s.start();
+  const current = s.call("computer_click", click);
+  blocked(await stale);
+  assert.equal(await current, undefined);
+  blocked(await s.call("computer_window", { window, action: "claim" }));
+});
+
+test("a retry cannot repeat a mutation under a new ID or reordered arguments", async () => {
+  const s = session("drive");
+  assert.equal(await s.call("computer_click", click), undefined);
+  s.result(success);
+  s.end();
+  s.resume();
+  blocked(
+    await s.call(
+      "computer_click",
+      { target: click.target, window },
+      undefined,
+      true,
+      "b",
+    ),
+  );
+  assert.equal(s.prompts.length, 1);
+  s.start();
+  assert.equal(await s.call("computer_click", click), undefined);
+});
+
+test("missing results keep mutations blocked even in a new prompt", async () => {
+  const s = session("drive");
+  assert.equal(await s.call("computer_click", click), undefined);
+  s.end();
+  s.start();
+  s.result(success);
+  blocked(await s.call("computer_window", { window, action: "claim" }));
 });
 
 test("non-object tool inputs are blocked without throwing", async () => {

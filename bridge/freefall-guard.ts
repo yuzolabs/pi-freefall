@@ -65,11 +65,22 @@ export default function freefallGuard(pi: ExtensionAPI) {
     block: true,
     reason: "Freefall denied this call. Stop and explain; do not retry.",
   };
-  let pending:
-    | "confirming"
-    | "stopped"
-    | { id: string; name: string }
-    | undefined;
+  let attempted = new Set<string>();
+  let running = false;
+  let confirming: symbol | undefined;
+  let pending: "stopped" | { id: string; name: string } | undefined;
+
+  pi.on("agent_start", () => {
+    running = true;
+  });
+  function stop() {
+    running = false;
+    confirming = undefined;
+    if (pending) pending = "stopped";
+  }
+  pi.on("agent_end", stop);
+  pi.on("agent_settled", stop);
+  pi.on("session_shutdown", stop);
 
   pi.on("session_start", (_, ctx) => {
     pi.setActiveTools([...active]);
@@ -81,6 +92,8 @@ export default function freefallGuard(pi: ExtensionAPI) {
       ctx.ui.setStatus("freefall-guard", mode);
   });
   pi.on("before_agent_start", () => {
+    stop();
+    attempted = new Set();
     pi.setActiveTools([...active]);
     return {
       systemPrompt: [
@@ -97,6 +110,8 @@ export default function freefallGuard(pi: ExtensionAPI) {
 
   pi.on("tool_call", async (event, ctx) => {
     const { toolName, input, toolCallId } = event;
+    const signal = ctx.signal;
+    if (!running || !signal || signal.aborted) return deny;
     if (
       event.parentToolCallId !== undefined ||
       !active.includes(toolName) ||
@@ -104,23 +119,36 @@ export default function freefallGuard(pi: ExtensionAPI) {
     )
       return deny;
     if (observations.includes(toolName)) return;
-    if (pending || !ctx.hasUI) return deny;
-    pending = "confirming";
+    if (pending || confirming || !ctx.hasUI) return deny;
+    const key = JSON.stringify(
+      [toolName, input],
+      ["window", "action", "target", "text"],
+    );
+    if (attempted.has(key)) return deny;
+    attempted.add(key);
+    const message = JSON.stringify(input);
+    const request = Symbol();
+    confirming = request;
+    let approved = false;
     try {
-      if (
-        (await ctx.ui.confirm(`Freefall: ${toolName}`, JSON.stringify(input), {
-          timeout: 60000,
-        })) === true
-      ) {
-        pending = { id: toolCallId, name: toolName };
-        return;
-      }
+      approved = await ctx.ui.confirm(`Freefall: ${toolName}`, message, {
+        timeout: 60000,
+        signal,
+      });
     } catch {
-      pending = "stopped";
+      if (confirming === request) stop();
       return deny;
     }
-    pending = undefined;
-    return deny;
+    if (confirming !== request) return deny;
+    confirming = undefined;
+    if (
+      signal.aborted ||
+      signal !== ctx.signal ||
+      JSON.stringify(input) !== message ||
+      approved !== true
+    )
+      return deny;
+    pending = { id: toolCallId, name: toolName };
   });
 
   pi.on("tool_result", (event) => {
